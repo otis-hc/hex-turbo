@@ -8,7 +8,7 @@
 //! 
 //! `hex-turbo` is a production-grade library engineered for high-throughput systems where CPU cycles are scarce and Undefined Behavior (UB) is unacceptable.
 //! 
-//! This crate provides runtime CPU detection to utilize **AVX512**, **AVX2**, or **SSE4.1** intrinsics.
+//! This crate provides runtime CPU detection to utilize **AVX512**, **AVX2** intrinsics.
 //! It includes a highly optimized scalar fallback for non-SIMD targets and supports `no_std` environments.
 //! 
 //! ## Usage
@@ -65,7 +65,7 @@
 //! | Feature | Default | Description |
 //! |---------|---------|-------------|
 //! | **`std`** | **Yes** | Enables `String` and `Vec` support. Disable this for `no_std` environments. |
-//! | **`simd`** | **Yes** | Enables runtime detection for **AVX512**, **AVX2**, and **SSE4.1** intrinsics. If disabled or unsupported by hardware, the crate falls back to scalar logic automatically. |
+//! | **`simd`** | **Yes** | Enables runtime detection for **AVX512**, **AVX2** intrinsics. If disabled or unsupported by hardware, the crate falls back to scalar logic automatically. |
 //! | **`unstable`** | **No** | Enables access to the raw, unsafe internal functions (e.g. `encode_avx2`). |
 //! 
 //! ## Safety & Verification
@@ -74,7 +74,7 @@
 //! To ensure safety, we employ a "Swiss Cheese" model of verification layers:
 //! 
 //! *   **Formal Verification (Kani):** Mathematical proofs ensure the kernels never read out of bounds or panic on any input (0..∞ bytes).
-//! *   **MIRI Audited:** All SIMD paths (AVX512, AVX2, SSE4.1) and Scalar fallbacks are verified with **MIRI** (Undefined Behavior checker) in CI to ensure strict memory safety.
+//! *   **MIRI Audited:** All SIMD paths (AVX512, AVX2) and Scalar fallbacks are verified with **MIRI** (Undefined Behavior checker) in CI to ensure strict memory safety.
 //! *   **MemorySanitizer:** The codebase is audited with MSan to prevent logic errors derived from reading uninitialized memory.
 //! *   **Fuzzing:** The codebase is fuzz-tested via `cargo-fuzz` (2.5B+ iterations).
 //! 
@@ -450,12 +450,6 @@ impl Engine {
                 unsafe { simd::encode_slice_avx2(&self.config, input, dst); }
                 return;
             }
-
-            // // Smart degrade: If len < 16, skip SSE4.1.
-            // if len >= 16 && std::is_x86_feature_detected!("sse4.1")  {
-            //     unsafe { simd::encode_slice_simd(&self.config, input, dst); }
-            //     return;
-            // }
         }
 
         // Fallback: Scalar / Non-x86 / Short inputs
@@ -481,11 +475,6 @@ impl Engine {
             if len >= 32 && std::is_x86_feature_detected!("avx2") {
                 return unsafe { simd::decode_slice_avx2(input, dst) };
             }
-
-            // // Smart degrade: Fallback to SSE4.1 if len is between 16 and 32.
-            // if len >= 16 && std::is_x86_feature_detected!("sse4.1")  {
-            //     return unsafe { simd::decode_slice_simd(input, dst) };
-            // }
         }
 
         // Fallback: Scalar / Non-x86 / Short inputs
