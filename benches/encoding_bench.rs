@@ -1,3 +1,9 @@
+//! Cross-crate hex codec comparison.
+//!
+//! Every engine writes into a caller-owned buffer that is allocated once,
+//! outside the timed loop, so what is measured is the codec and nothing else.
+//! Every engine also produces lowercase, so all four are doing identical work.
+
 use criterion::{
     AxisScale, BenchmarkId, Criterion, PlotConfiguration, Throughput, criterion_group,
     criterion_main,
@@ -8,16 +14,16 @@ use std::hint::black_box;
 use std::time::Duration;
 
 // 1. The hex-turbo
-use hex_turbo::{LOWER_CASE as TURBO_LOWER, UPPER_CASE as TURBO_UPPER};
+use hex_turbo::LOWER_CASE as TURBO;
 
 // 2. Competitor 1: The standard 'hex' crate
-use hex::{decode as decode_std, encode as encode_std};
+use hex::{decode_to_slice as decode_std, encode as encode_std, encode_to_slice as encode_std_into};
 
 // 3. Competitor 2: The 'faster-hex' crate
 use faster_hex::{hex_decode as decode_fast, hex_encode as encode_fast};
 
 // 4. Competitor 3: The 'hex-simd' crate
-use hex_simd::{AsciiCase, decode_append, encode_append};
+use hex_simd::{AsOut, AsciiCase, decode as decode_simd, encode as encode_simd};
 
 fn generate_random_data(size: usize) -> Vec<u8> {
     let mut data = vec![0u8; size];
@@ -60,146 +66,110 @@ fn bench_comparison(c: &mut Criterion) {
 
     for size in sizes.iter() {
         let input_data = generate_random_data(*size);
+        let encoded_str = encode_std(&input_data);
 
         // ======================================================================
         // ENCODE
         // ======================================================================
         group.throughput(Throughput::Bytes(*size as u64));
 
-        // 1a. Hex Turbo (Upper Case - Allocating)
-        if should_run("turbo") || should_run("upper") {
-            group.bench_with_input(
-                BenchmarkId::new("Encode/Turbo", size),
-                &input_data,
-                |b, d| b.iter(|| TURBO_UPPER.encode(black_box(d))),
-            );
-        }
+        let mut encode_buffer = vec![0u8; *size * 2];
 
-        // 1b. Hex Turbo (Upper Case - Buff / No-Alloc)
-        if should_run("turbo-buff") || should_run("upper-buff") {
-            let encoded_len = TURBO_UPPER.encoded_len(*size);
-            let mut output_buffer = vec![0u8; encoded_len];
-            group.bench_with_input(
-                BenchmarkId::new("Encode/TurboBuff", size),
-                &input_data,
-                |b, d| {
-                    b.iter(|| TURBO_UPPER.encode_into(black_box(d), black_box(&mut output_buffer)))
-                },
-            );
+        // 1. Hex Turbo
+        if should_run("turbo") {
+            group.bench_with_input(BenchmarkId::new("Encode/Turbo", size), &input_data, |b, d| {
+                b.iter(|| {
+                    TURBO
+                        .encode_into(black_box(d), black_box(&mut encode_buffer))
+                        .unwrap()
+                })
+            });
         }
 
         // 2. Hex Standard (hex crate)
         if should_run("std") || should_run("hex") {
             group.bench_with_input(BenchmarkId::new("Encode/Std", size), &input_data, |b, d| {
-                b.iter(|| encode_std(black_box(d)))
+                b.iter(|| {
+                    encode_std_into(black_box(d), black_box(&mut encode_buffer)).unwrap();
+                })
             });
         }
 
-        // 3. Faster-hex (buffer-only)
+        // 3. Faster-hex
         if should_run("fast") {
-            let mut output_buffer = vec![0u8; *size * 2];
-            group.bench_with_input(
-                BenchmarkId::new("Encode/FastBuff", size),
-                &input_data,
-                |b, d| {
-                    b.iter(|| {
-                        encode_fast(black_box(d), black_box(&mut output_buffer)).unwrap();
-                    })
-                },
-            );
+            group.bench_with_input(BenchmarkId::new("Encode/Fast", size), &input_data, |b, d| {
+                b.iter(|| {
+                    encode_fast(black_box(d), black_box(&mut encode_buffer)).unwrap();
+                })
+            });
         }
 
-        // 4. Hex-SIMD (zero-allocation via append + truncate)
+        // 4. Hex-SIMD
         if should_run("simd") {
-            let mut output_buffer = vec![0u8; 0];
-            output_buffer.reserve(*size * 2);
-            group.bench_with_input(
-                BenchmarkId::new("Encode/SimdBuff", size),
-                &input_data,
-                |b, d| {
-                    b.iter(|| {
-                        output_buffer.truncate(0);
-                        encode_append(
-                            black_box(d),
-                            black_box(&mut output_buffer),
-                            black_box(AsciiCase::Lower),
-                        );
-                    })
-                },
-            );
+            group.bench_with_input(BenchmarkId::new("Encode/Simd", size), &input_data, |b, d| {
+                b.iter(|| {
+                    black_box(encode_simd(
+                        black_box(d),
+                        black_box(&mut encode_buffer).as_out(),
+                        AsciiCase::Lower,
+                    ));
+                })
+            });
         }
 
         // ======================================================================
         // DECODE
         // ======================================================================
-        let encoded_str = encode_std(&input_data);
         group.throughput(Throughput::Bytes(encoded_str.len() as u64));
 
-        // 1a. Hex Turbo Decode (Allocating)
+        let mut decode_buffer = vec![0u8; *size];
+
+        // 1. Hex Turbo
         if should_run("turbo") {
             group.bench_with_input(
                 BenchmarkId::new("Decode/Turbo", size),
                 &encoded_str,
-                |b, s| b.iter(|| TURBO_LOWER.decode(black_box(s)).unwrap()),
-            );
-        }
-
-        // 1b. Hex Turbo Decode (Buff / No-Alloc)
-        if should_run("turbo-buff") {
-            let decoded_len = TURBO_LOWER.decoded_len(encoded_str.len());
-            let mut output_buffer = vec![0u8; decoded_len];
-            group.bench_with_input(
-                BenchmarkId::new("Decode/TurboBuff", size),
-                &encoded_str,
                 |b, s| {
                     b.iter(|| {
-                        TURBO_LOWER
-                            .decode_into(black_box(s.as_bytes()), black_box(&mut output_buffer))
+                        TURBO
+                            .decode_into(black_box(s.as_bytes()), black_box(&mut decode_buffer))
                             .unwrap()
                     })
                 },
             );
         }
 
-        // 2. Hex Standard Decode (hex crate)
-        if should_run("std") {
-            group.bench_with_input(
-                BenchmarkId::new("Decode/Std", size),
-                &encoded_str,
-                |b, s| b.iter(|| decode_std(black_box(s)).unwrap()),
-            );
+        // 2. Hex Standard (hex crate)
+        if should_run("std") || should_run("hex") {
+            group.bench_with_input(BenchmarkId::new("Decode/Std", size), &encoded_str, |b, s| {
+                b.iter(|| {
+                    decode_std(black_box(s), black_box(&mut decode_buffer)).unwrap();
+                })
+            });
         }
 
-        // 3. Faster-hex Decode (buffer-only)
+        // 3. Faster-hex
         if should_run("fast") {
-            let decoded_len = encoded_str.len() / 2;
-            let mut output_buffer = vec![0u8; decoded_len];
-            group.bench_with_input(
-                BenchmarkId::new("Decode/FastBuff", size),
-                &encoded_str,
-                |b, s| {
-                    b.iter(|| {
-                        decode_fast(black_box(s.as_bytes()), black_box(&mut output_buffer))
-                            .unwrap();
-                    })
-                },
-            );
+            group.bench_with_input(BenchmarkId::new("Decode/Fast", size), &encoded_str, |b, s| {
+                b.iter(|| {
+                    decode_fast(black_box(s.as_bytes()), black_box(&mut decode_buffer)).unwrap();
+                })
+            });
         }
 
-        // 4. Hex-SIMD (zero-allocation via append + truncate)
+        // 4. Hex-SIMD
         if should_run("simd") {
-            let mut output_buffer = vec![0u8; 0];
-            output_buffer.reserve(*size);
-            group.bench_with_input(
-                BenchmarkId::new("Decode/SimdBuff", size),
-                &encoded_str,
-                |b, s| {
-                    b.iter(|| {
-                        output_buffer.truncate(0);
-                        decode_append(black_box(s), black_box(&mut output_buffer)).unwrap();
-                    })
-                },
-            );
+            group.bench_with_input(BenchmarkId::new("Decode/Simd", size), &encoded_str, |b, s| {
+                b.iter(|| {
+                    black_box(
+                        decode_simd(
+                            black_box(s.as_bytes()),
+                            black_box(&mut decode_buffer).as_out(),
+                        )
+                        .unwrap(),
+                    );
+                })
+            });
         }
     }
     group.finish();

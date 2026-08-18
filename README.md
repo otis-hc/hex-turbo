@@ -16,8 +16,8 @@
 Behavior is unacceptable. It picks the best kernel available at runtime:
 
 * **x86_64:** AVX-512 (`avx512f` + `avx512bw`) or AVX2, via runtime CPU detection.
-* **Everything else (including ARM):** a SWAR scalar kernel that moves 8 bytes per
-  `u64` word instead of one byte at a time.
+* **Everything else (including ARM):** a scalar kernel in **100% safe Rust** —
+  `#![forbid(unsafe_code)]`, no raw pointers, no `get_unchecked`.
 
 Dispatch also degrades on *size*, not just on CPU flags: inputs under 64 bytes skip
 AVX-512 and inputs under 32 bytes skip AVX2, so short payloads don't pay for a vector
@@ -85,10 +85,12 @@ A buffer that's too small is an error (`Error::BufferTooSmall`), never a panic.
 | :--- | :---: | :--- |
 | `std` | **Yes** | `String`/`Vec` support. Disable for `no_std` (the `_into` APIs need no allocator). |
 | `simd` | **Yes** | AVX-512 and AVX2 kernels + runtime detection on x86/x86_64. Implies `std`. |
-| `unstable` | **No** | Exposes the raw internal kernels (`encode_avx2`, `encode_avx512`, …). These are `unsafe` — you own their preconditions. |
+| `unstable` | **No** | Reserved for exposing the raw internal kernels. Currently a no-op — the kernels are still private. |
 
 Runtime detection gates every SIMD call, so enabling `simd` on a host without the
-instructions just falls through to scalar. `serde` support is deliberately not included:
+instructions just falls through to scalar. Disable `simd` and the crate contains no
+`unsafe` at all: the whole thing compiles under `#![forbid(unsafe_code)]`, with nothing
+left to audit. `serde` support is deliberately not included:
 the dependency tree is empty, and the `_into` APIs make a wrapper trivial to write.
 
 ## Compatibility & Stability
@@ -114,20 +116,33 @@ The design goal is maximum throughput *within* Rust's safety guarantees: vectori
 movement instead of byte-at-a-time lookup tables, with error detection pushed into
 bitmasks *after* the vector op so the hot loop stays branchless.
 
-* **Scalar (SWAR).** Casts to `u64` and builds both output characters per input byte with
-  shifts and masks, so 8 bytes move per word instead of 8 table lookups. Uses raw pointer
-  arithmetic — this kernel is `unsafe`, and is covered by the same Kani proofs as the
-  vector paths.
-* **AVX2.** Nibble extraction with `vpshufb` through a 16-entry alphabet LUT; decode pairs
-  characters with `vpmaddubs` and packs with `vpackuswb`, while validation falls out of a
-  `vptest` over the same registers rather than a per-byte branch. 256-bit registers behave
-  as two 128-bit lanes, so the pack step is permuted back into order instead of dropping
-  to scalar.
+* **Scalar — safe Rust, two different shapes.** The two directions are limited by
+  opposite halves of the core, so they don't share a technique. *Encode* is
+  load-limited: a 512-byte table maps one input byte straight to the two characters
+  it encodes, which saturates both load ports at ~1.0 cycles/byte. *Decode* is
+  ALU-limited, so it uses no table at all — it splits nibbles arithmetically inside
+  a `u64` and validates by re-encoding the result and comparing, which is one branch
+  per 8 characters. Four independent groups per iteration overlap those dependency
+  chains. Bounds come from `chunks_exact` and slice splitting, which the optimizer
+  turns back into an unchecked pointer walk.
+* **AVX2.** Encode widens each input byte to a 16-bit lane with `vpmovzxbw` — the exact
+  span of its two output characters — so a single `vpshufb` through the alphabet LUT emits
+  both, in order, with no lane fixup. That halves the pressure on port 5, the one port
+  every 256-bit shuffle competes for. Short inputs keep the older two-lookup-plus-`vpunpck`
+  loop, which spends more port-5 uops but reaches its floor on the first iteration.
+  Decode classifies a character and derives its nibble offset from two LUT lookups at once,
+  pairs characters with `vpmaddubs`, and packs with `vpackuswb`; validity is folded across
+  the whole input with `vpminub` and inspected once at the end, so no iteration carries a
+  branch.
 * **AVX-512.** Same shape at 512 bits (`vpshufb`/`vpmaddubs`/`vpmovwb`), with 32 `zmm`
   registers keeping the LUTs and constants resident across an unrolled loop. Requires
   `avx512f` + `avx512bw`; both are checked at runtime.
 * **Dispatch.** x86 picks AVX-512 (≥64 B) → AVX2 (≥32 B) → scalar, at runtime, guarding
-  against `SIGILL`; every other architecture compiles down to scalar only.
+  against `SIGILL`; every other architecture compiles down to scalar only. Feature
+  detection runs *once*: each kernel slot starts out pointing at its own resolver, which
+  overwrites the slot with the kernel this CPU should use. Steady state is one relaxed
+  load and an indirect call — re-running `is_x86_feature_detected!` per call cost ~6 core
+  cycles, which a 32-byte payload cannot absorb.
 
 </details>
 
@@ -162,14 +177,15 @@ allocating API), `turbo-buff` (zero-allocation API), `simd` (`hex-simd`), `fast`
 
 ## Safety & Verification
 
-**Philosophy:** `Safety > Performance > Convenience`. Every kernel here — scalar
-included — uses `unsafe` pointer arithmetic, and the vector ones use SIMD intrinsics on
-top of that. Rather than rely on review alone we stack independent layers that cover each
-other's blind spots.
+**Philosophy:** `Safety > Performance > Convenience`. The scalar kernel is plain safe
+Rust and carries `#![forbid(unsafe_code)]`, so on a scalar-only build there is no
+`unsafe` in the crate to audit. The vector kernels are a different matter — SIMD
+intrinsics and raw pointer arithmetic — so rather than rely on review alone we stack
+independent layers that cover each other's blind spots.
 
 | Kernel | MIRI | MSan | Kani | Fuzzing |
 | :--- | :---: | :---: | :---: | :---: |
-| **Scalar (SWAR)** | ✅ | ✅ | ✅ | ⏳ |
+| **Scalar (safe Rust)** | ✅ | ✅ | ✅ | ⏳ |
 | **AVX2** | ✅ | ✅ | ✅ | ⏳ |
 | **AVX-512** | ✅ | ✅ | ✅ | ⏳ |
 
@@ -234,7 +250,7 @@ Not yet. It's pre-1.0, benchmarks aren't rerun on the current code, and fuzzing 
 up. The CI gates (Kani, MIRI, MSan, tests) are real and enforced on every PR.
 
 **Does it work on ARM / Apple Silicon?**
-It compiles and runs, on the scalar SWAR kernel. There is no NEON kernel — a native ARM
+It compiles and runs, on the safe scalar kernel. There is no NEON kernel — a native ARM
 path is on the roadmap, not in the crate.
 
 **What happens on an x86 CPU without AVX-512 or AVX2?**
@@ -251,14 +267,16 @@ hex-turbo = { version = "0.1", default-features = false }
 
 **Can I crash the decoder with garbage input?**
 No. Invalid characters, odd lengths, and arbitrary binary noise return `Err`, never a
-panic or UB — that's exactly what the Kani robustness proofs cover. This holds for the
-safe API; the `unstable` kernels are raw `unsafe` functions whose preconditions are yours
-to uphold.
+panic or UB — that's what the Kani robustness proofs cover, and the decoder's validity
+check is exercised against every one of the 256 byte values in every position of a block
+by `tests/differential.rs`.
 
 **Why is `unsafe` acceptable here at all?**
-Vectorized hex can't be written in safe Rust — the intrinsics themselves require `unsafe`,
-and the SWAR scalar path uses raw pointers for the same reason. The answer is to prove the
-`unsafe` correct with independent tools rather than ask you to trust a code review.
+Only the vector kernels use it — vectorized hex can't be written in safe Rust, because
+the intrinsics themselves require `unsafe`. The scalar kernel needs none and has none.
+For the vector paths the answer is to prove the `unsafe` correct with independent tools
+rather than ask you to trust a code review; if you'd rather carry none of it, disable
+`simd` and the crate is `#![forbid(unsafe_code)]` end to end.
 
 **Do you support `serde`?**
 No. It was removed to keep the dependency tree empty; wrap the `_into` APIs in your own

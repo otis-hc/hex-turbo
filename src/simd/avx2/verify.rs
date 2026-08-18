@@ -1,187 +1,11 @@
-use crate::{Config, Error, scalar};
+//! AVX2 verification: Kani proofs, Intel-pseudocode intrinsic stubs, and the
+//! Miri coverage suite. Split out of the production module purely to keep it
+//! lean; nothing here is compiled into a normal build.
 
-#[cfg(target_arch = "x86")]
-use std::arch::x86::*;
-#[cfg(target_arch = "x86_64")]
-use std::arch::x86_64::*;
-
-// --- CONSTANTS ---
-
-// Duplicated 16-byte tables for AVX2 pshufb (Encoding)
-const HEX_TABLE_UPPER: [u8; 32] = [
-    b'0', b'1', b'2', b'3', b'4', b'5', b'6', b'7', b'8', b'9', b'A', b'B', b'C', b'D', b'E', b'F',
-    b'0', b'1', b'2', b'3', b'4', b'5', b'6', b'7', b'8', b'9', b'A', b'B', b'C', b'D', b'E', b'F',
-];
-
-const HEX_TABLE_LOWER: [u8; 32] = [
-    b'0', b'1', b'2', b'3', b'4', b'5', b'6', b'7', b'8', b'9', b'a', b'b', b'c', b'd', b'e', b'f',
-    b'0', b'1', b'2', b'3', b'4', b'5', b'6', b'7', b'8', b'9', b'a', b'b', b'c', b'd', b'e', b'f',
-];
-
-// Duplicated 16-byte LUTs and weights for AVX2 (Decoding)
-const LUT_HI: [u8; 32] = [
-    0, 0, 0, 128, 73, 0, 73, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 73, 0, 73, 0, 0, 0, 0, 0, 0,
-    0, 0, 0,
-];
-const LUT_LO: [u8; 32] = [
-    128, 192, 192, 192, 192, 192, 192, 128, 128, 128, 0, 0, 0, 0, 0, 0, 128, 192, 192, 192, 192,
-    192, 192, 128, 128, 128, 0, 0, 0, 0, 0, 0,
-];
-const WEIGHTS: [u8; 32] = [
-    16, 1, 16, 1, 16, 1, 16, 1, 16, 1, 16, 1, 16, 1, 16, 1, 16, 1, 16, 1, 16, 1, 16, 1, 16, 1, 16,
-    1, 16, 1, 16, 1,
-];
-
-// --- ENCODING ---
-
-#[target_feature(enable = "avx2")]
-pub unsafe fn encode_slice_avx2(config: &Config, input: &[u8], mut dst: *mut u8) {
-    let table_ptr = if config.uppercase {
-        HEX_TABLE_UPPER.as_ptr()
-    } else {
-        HEX_TABLE_LOWER.as_ptr()
-    };
-    let table = unsafe { _mm256_loadu_si256(table_ptr as *const __m256i) };
-    let mask_0f = _mm256_set1_epi8(0x0F);
-
-    macro_rules! encode_chunk {
-        ($in_vec:expr, $dst_ptr:expr) => {{
-            let low_idx = _mm256_and_si256($in_vec, mask_0f);
-            let high_idx = _mm256_and_si256(_mm256_srli_epi16($in_vec, 4), mask_0f);
-
-            let low_chars = _mm256_shuffle_epi8(table, low_idx);
-            let high_chars = _mm256_shuffle_epi8(table, high_idx);
-
-            let inter_lo = _mm256_unpacklo_epi8(high_chars, low_chars);
-            let inter_hi = _mm256_unpackhi_epi8(high_chars, low_chars);
-
-            let out0 = _mm256_permute2x128_si256(inter_lo, inter_hi, 0x20);
-            let out1 = _mm256_permute2x128_si256(inter_lo, inter_hi, 0x31);
-
-            unsafe { _mm256_storeu_si256($dst_ptr as *mut __m256i, out0) };
-            unsafe { _mm256_storeu_si256($dst_ptr.add(32) as *mut __m256i, out1) };
-        }};
-    }
-
-    let mut src = input;
-
-    while src.len() >= 128 {
-        let v0 = unsafe { _mm256_loadu_si256(src.as_ptr() as *const __m256i) };
-        let v1 = unsafe { _mm256_loadu_si256(src.as_ptr().add(32) as *const __m256i) };
-        let v2 = unsafe { _mm256_loadu_si256(src.as_ptr().add(64) as *const __m256i) };
-        let v3 = unsafe { _mm256_loadu_si256(src.as_ptr().add(96) as *const __m256i) };
-
-        encode_chunk!(v0, dst);
-        encode_chunk!(v1, dst.add(64));
-        encode_chunk!(v2, dst.add(128));
-        encode_chunk!(v3, dst.add(192));
-
-        src = &src[128..];
-        dst = unsafe { dst.add(256) };
-    }
-
-    while src.len() >= 32 {
-        let v = unsafe { _mm256_loadu_si256(src.as_ptr() as *const __m256i) };
-        encode_chunk!(v, dst);
-
-        src = &src[32..];
-        dst = unsafe { dst.add(64) };
-    }
-
-    if !src.is_empty() {
-        unsafe { scalar::encode_slice_unsafe(config, src, dst) };
-    }
-}
-
-// --- DECODING ---
-
-#[target_feature(enable = "avx2")]
-pub unsafe fn decode_slice_avx2(input: &[u8], mut dst: *mut u8) -> Result<(), Error> {
-    let lut_hi = unsafe { _mm256_loadu_si256(LUT_HI.as_ptr() as *const __m256i) };
-    let lut_lo = unsafe { _mm256_loadu_si256(LUT_LO.as_ptr() as *const __m256i) };
-    let weights = unsafe { _mm256_loadu_si256(WEIGHTS.as_ptr() as *const __m256i) };
-
-    let mask_0f = _mm256_set1_epi8(0x0F);
-    let zero = _mm256_setzero_si256();
-
-    macro_rules! decode_chunk {
-        ($input:expr) => {{
-            let lo = _mm256_and_si256($input, mask_0f);
-            let hi = _mm256_and_si256(_mm256_srli_epi16($input, 4), mask_0f);
-
-            let hi_props = _mm256_shuffle_epi8(lut_hi, hi);
-            let lo_props = _mm256_shuffle_epi8(lut_lo, lo);
-
-            let valid = _mm256_and_si256(hi_props, lo_props);
-
-            let offset = _mm256_and_si256(hi_props, mask_0f);
-            let nibbles = _mm256_add_epi8(lo, offset);
-
-            let pairs = _mm256_maddubs_epi16(nibbles, weights);
-
-            (pairs, valid)
-        }};
-    }
-
-    let mut src = input;
-
-    while src.len() >= 128 {
-        let v0 = unsafe { _mm256_loadu_si256(src.as_ptr() as *const __m256i) };
-        let v1 = unsafe { _mm256_loadu_si256(src.as_ptr().add(32) as *const __m256i) };
-        let v2 = unsafe { _mm256_loadu_si256(src.as_ptr().add(64) as *const __m256i) };
-        let v3 = unsafe { _mm256_loadu_si256(src.as_ptr().add(96) as *const __m256i) };
-
-        let (r0, v0_val) = decode_chunk!(v0);
-        let (r1, v1_val) = decode_chunk!(v1);
-        let (r2, v2_val) = decode_chunk!(v2);
-        let (r3, v3_val) = decode_chunk!(v3);
-
-        let v01 = _mm256_min_epu8(v0_val, v1_val);
-        let v23 = _mm256_min_epu8(v2_val, v3_val);
-        let valid_all = _mm256_min_epu8(v01, v23);
-
-        let err = _mm256_cmpeq_epi8(valid_all, zero);
-        if _mm256_movemask_epi8(err) != 0 {
-            return Err(Error::InvalidCharacter);
-        }
-
-        let packed01 = _mm256_packus_epi16(r0, r1);
-        let ordered01 = _mm256_permute4x64_epi64(packed01, 0xD8);
-        unsafe { _mm256_storeu_si256(dst as *mut __m256i, ordered01) };
-
-        let packed23 = _mm256_packus_epi16(r2, r3);
-        let ordered23 = _mm256_permute4x64_epi64(packed23, 0xD8);
-        unsafe { _mm256_storeu_si256(dst.add(32) as *mut __m256i, ordered23) };
-
-        src = &src[128..];
-        dst = unsafe { dst.add(64) };
-    }
-
-    while src.len() >= 32 {
-        let v = unsafe { _mm256_loadu_si256(src.as_ptr() as *const __m256i) };
-        let (pairs, valid) = decode_chunk!(v);
-
-        let err = _mm256_cmpeq_epi8(valid, zero);
-        if _mm256_movemask_epi8(err) != 0 {
-            return Err(Error::InvalidCharacter);
-        }
-
-        let low = _mm256_castsi256_si128(pairs);
-        let high = _mm256_extracti128_si256(pairs, 1);
-        let res = _mm_packus_epi16(low, high);
-
-        unsafe { _mm_storeu_si128(dst as *mut __m128i, res) };
-
-        src = &src[32..];
-        dst = unsafe { dst.add(16) };
-    }
-
-    if !src.is_empty() {
-        (unsafe { scalar::decode_slice_unsafe(src, dst) })?;
-    }
-
-    Ok(())
-}
+// Re-exported to the `kani`/`miri` submodules below; neither is compiled in a
+// plain `cargo test`, so the glob looks unused there.
+#[allow(unused_imports)]
+use super::*;
 
 // --- KANI (FORMAL VERIFICATION) ---
 
@@ -380,14 +204,14 @@ mod kani_verification_avx2 {
 
         unsafe {
             // 1. Encode
-            encode_slice_avx2(&config, &input, enc_buf.as_mut_ptr());
+            encode_slice_avx2(&config, &input, &mut enc_buf);
 
             // Calculate actual encoded length for slicing
             let encoded_slice = &enc_buf[..input_len * 2];
 
             // 2. Decode
             // This MUST succeed for valid encoded output
-            decode_slice_avx2(encoded_slice, dec_buf.as_mut_ptr())
+            decode_slice_avx2(encoded_slice, &mut dec_buf)
                 .expect("Valid encoding failed to decode");
 
             // 3. Verify
@@ -416,7 +240,7 @@ mod kani_verification_avx2 {
         unsafe {
             // We ignore the Result. We only care that this function call
             // returns safely (Ok or Err) and does not crash.
-            let _ = decode_slice_avx2(&input, output.as_mut_ptr());
+            let _ = decode_slice_avx2(&input, &mut output);
         }
     }
 }
@@ -452,7 +276,7 @@ mod avx2_miri_tests {
 
         let mut enc_buf = vec![0u8; len * 2];
         unsafe {
-            encode_slice_avx2(config, input, enc_buf.as_mut_ptr());
+            encode_slice_avx2(config, input, &mut enc_buf);
         }
 
         assert_eq!(
@@ -465,7 +289,7 @@ mod avx2_miri_tests {
         // --- Decoding (own output) ---
         let mut dec_buf = vec![0u8; len];
         unsafe {
-            decode_slice_avx2(&enc_buf, dec_buf.as_mut_ptr())
+            decode_slice_avx2(&enc_buf, &mut dec_buf)
                 .expect("AVX2 decoder failed on valid own output")
         };
 
@@ -521,7 +345,7 @@ mod avx2_miri_tests {
 
         let mut dec_buf = vec![0u8; 64];
         unsafe {
-            decode_slice_avx2(&mixed_hex, dec_buf.as_mut_ptr())
+            decode_slice_avx2(&mixed_hex, &mut dec_buf)
                 .expect("AVX2 decoder failed on valid mixed-case input")
         };
 
@@ -535,13 +359,13 @@ mod avx2_miri_tests {
         // 1. Invalid character in SIMD region (64 hex chars = 32 bytes = 1 AVX2 chunk)
         let mut invalid_simd = vec![b'0'; 64];
         invalid_simd[33] = b'g'; // 'g' is strictly invalid in hex
-        let res = unsafe { decode_slice_avx2(&invalid_simd, out.as_mut_ptr()) };
+        let res = unsafe { decode_slice_avx2(&invalid_simd, &mut out) };
         assert_eq!(res, Err(Error::InvalidCharacter));
 
         // 2. Invalid character in Scalar/Tail region (66 chars = 64 SIMD + 2 scalar)
         let mut invalid_tail = vec![b'0'; 66];
         invalid_tail[65] = b'g';
-        let res = unsafe { decode_slice_avx2(&invalid_tail, out.as_mut_ptr()) };
+        let res = unsafe { decode_slice_avx2(&invalid_tail, &mut out) };
         assert_eq!(res, Err(Error::InvalidCharacter));
     }
 }

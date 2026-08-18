@@ -322,7 +322,6 @@ dependencies = [
  "faster-hex",
  "hex",
  "hex-simd",
- "hex-turbo",
  "rand",
 ]
 
