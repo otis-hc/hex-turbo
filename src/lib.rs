@@ -68,7 +68,6 @@
 //! |---------|---------|-------------|
 //! | **`std`** | **Yes** | Enables `String` and `Vec` support. Disable this for `no_std` environments. |
 //! | **`simd`** | **Yes** | Enables runtime detection for **AVX512** and **AVX2** intrinsics. If disabled or unsupported by hardware, the crate falls back to scalar logic. |
-//! | **`serde`** | **No** | Enables support for serde and adds `hex_turbo::serde` functions. |
 //! | **`unstable`** | **No** | Enables access to the raw, unsafe internal functions (e.g. `encode_avx2`). |
 //! 
 //! ## Safety & Verification
@@ -81,7 +80,7 @@
 //! * **MemorySanitizer:** The codebase is audited with MSan to prevent logic errors derived from reading uninitialized memory.
 //! * **Fuzzing:** The codebase is fuzz-tested via `cargo-fuzz` (2.5B+ iterations).
 //! 
-//! **[Learn More](https://tee-git.com/hacer-bark/hex-turbo/blob/main/docs/verification.md)**: Details on our threat model and formal verification strategy.
+//! **[Learn More](https://tee-git.com/hacer-bark/hex-turbo#safety--verification)**: Details on our threat model and formal verification strategy.
 
 #![cfg_attr(not(any(feature = "std", test)), no_std)]
 #![doc(issue_tracker_base_url = "https://tee-git.com/hacer-bark/hex-turbo/issues/")]
@@ -91,11 +90,9 @@
 #![warn(unused_qualifications)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
-// Use `serde` when enabled
-#[cfg(feature = "serde")]
-use ::serde::{Deserialize, Serialize};
-#[cfg(feature = "serde")]
-pub mod serde;
+#[cfg(all(doctest, feature = "std"))]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;
 
 // Scalar implementation
 mod scalar;
@@ -111,7 +108,6 @@ mod simd;
 
 /// Errors that can occur during Hex encoding or decoding operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub enum Error {
     /// The input length is invalid for Hex decoding.
     ///
@@ -157,7 +153,6 @@ impl std::error::Error for Error {}
 /// This struct uses `repr(C)` to ensure predictable memory layout.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub(crate) struct Config {
     pub uppercase: bool,
 }
@@ -186,7 +181,6 @@ pub(crate) struct Config {
 /// # }
 /// ```
 #[derive(Debug, Clone, Copy)]
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct Engine {
     pub(crate) config: Config,
 }
