@@ -3,7 +3,7 @@
   <p><strong>A Rust hex codec with runtime AVX-512/AVX2 dispatch, whose <code>unsafe</code> kernels are checked by a model checker, not just by review.</strong></p>
 
   [![Crates.io](https://img.shields.io/crates/v/hex-turbo.svg?style=for-the-badge&color=fc8d62)](https://crates.io/crates/hex-turbo)
-  [![License](https://img.shields.io/crates/l/hex-turbo.svg?style=for-the-badge&color=8da0cb)](https://crates.io/crates/hex-turbo)
+  [![License](https://img.shields.io/badge/license-0BSD-8da0cb.svg?style=for-the-badge)](#license)
 </div>
 
 <br/>
@@ -284,13 +284,7 @@ No. It was removed to keep the dependency tree empty; wrap the `_into` APIs in y
 
 ## License
 
-Licensed under either of
-
-- [Apache License, Version 2.0](https://tee-git.com/hacer-bark/hex-turbo/blob/main/LICENSE-APACHE)
-- [MIT license](https://tee-git.com/hacer-bark/hex-turbo/blob/main/LICENSE-MIT)
-
-at your option.
+Licensed under the [0BSD license](https://tee-git.com/hacer-bark/hex-turbo/blob/main/LICENSE).
 
 Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in
-this crate, as defined in the Apache-2.0 license, shall be dual licensed as above, without any
-additional terms or conditions.
+this crate shall be licensed as above, without any additional terms or conditions.
