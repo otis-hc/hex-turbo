@@ -1,6 +1,6 @@
 <div align="center">
   <h1>Hex Turbo</h1>
-  <p><strong>A Rust hex codec with runtime AVX-512/AVX2 dispatch, whose <code>unsafe</code> kernels are checked by a model checker, not just by review.</strong></p>
+  <p><strong>A Rust hex codec that peaks past 150 GiB/s, with its <code>unsafe</code> SIMD checked by MIRI and MSan, not just by review.</strong></p>
 
   [![Crates.io](https://img.shields.io/crates/v/hex-turbo.svg?style=for-the-badge&color=fc8d62)](https://crates.io/crates/hex-turbo)
   [![License](https://img.shields.io/badge/license-0BSD-8da0cb.svg?style=for-the-badge)](#license)
@@ -8,20 +8,21 @@
 
 <br/>
 
-> ⚠️ **Status: pre-0.2, under active development.** The API works and the CI gates below
-> are real, but the numbers marked _TBD_ in this README are not measured yet on the
-> current code — don't quote them, and don't treat this as a settled release.
-
 `hex-turbo` targets high-throughput systems where CPU cycles are scarce and Undefined
 Behavior is unacceptable. It picks the best kernel available at runtime:
 
-* **x86_64:** AVX-512 (`avx512f` + `avx512bw`) or AVX2, via runtime CPU detection.
+* **x86_64:** AVX-512 VBMI (`avx512f` + `avx512bw` + `avx512vbmi`) or AVX2, via runtime
+  CPU detection.
 * **Everything else (including ARM):** a scalar kernel in **100% safe Rust** —
   `#![forbid(unsafe_code)]`, no raw pointers, no `get_unchecked`.
 
 Dispatch also degrades on *size*, not just on CPU flags: inputs under 64 bytes skip
-AVX-512 and inputs under 32 bytes skip AVX2, so short payloads don't pay for a vector
+AVX-512 VBMI and inputs under 32 bytes skip AVX2, so short payloads don't pay for a vector
 setup they can't amortize.
+
+<img alt="Hex throughput by payload size on AWS c8a.large (AMD EPYC 9R45) — hex-turbo peaks above 150 GiB/s decode and 74 GiB/s encode" src="benches/results/throughput.png">
+
+<p align="center"><sub>AWS <code>c8a.large</code> (AMD EPYC 9R45). See <a href="#benchmarks">Benchmarks</a>.</sub></p>
 
 There's no NEON kernel yet, no WASM SIMD, and no alphabet beyond standard hex — if you
 need any of those, this isn't that crate. See the [FAQ](#faq).
@@ -84,7 +85,7 @@ A buffer that's too small is an error (`Error::BufferTooSmall`), never a panic.
 | Feature | Default | Description |
 | :--- | :---: | :--- |
 | `std` | **Yes** | `String`/`Vec` support. Disable for `no_std` (the `_into` APIs need no allocator). |
-| `simd` | **Yes** | AVX-512 and AVX2 kernels + runtime detection on x86/x86_64. Implies `std`. |
+| `simd` | **Yes** | AVX-512 VBMI and AVX2 kernels + runtime detection on x86/x86_64. Implies `std`. |
 | `unstable` | **No** | Reserved for exposing the raw internal kernels. Currently a no-op — the kernels are still private. |
 
 Runtime detection gates every SIMD call, so enabling `simd` on a host without the
@@ -95,13 +96,12 @@ the dependency tree is empty, and the `_into` APIs make a wrapper trivial to wri
 
 ## Compatibility & Stability
 
-**MSRV: Rust 1.89.0.** We rely on recently stabilized AVX-512 intrinsics in `core` and do
+**MSRV: Rust 1.89.0.** We rely on recently stabilized AVX-512 VBMI intrinsics in `core` and do
 not plan to lower this. Edition 2024.
 
 The public API (`Engine`, the two engine constants, `Error`, the free functions) is
-expected to stay source-compatible through the `0.1.x` line, but this is pre-1.0 software
-under active development — treat anything behind `unstable` as free to change without
-notice.
+stable and source-compatible through the `0.1.x` line, following SemVer. Anything behind
+`unstable` is exempt and free to change without notice.
 
 Output is standard hex (RFC 4648 §8): `LOWER_CASE` emits `[0-9a-f]`, `UPPER_CASE` emits
 `[0-9A-F]`, and both decoders accept mixed case. It is a drop-in data-format match for
@@ -134,10 +134,16 @@ bitmasks *after* the vector op so the hot loop stays branchless.
   pairs characters with `vpmaddubs`, and packs with `vpackuswb`; validity is folded across
   the whole input with `vpminub` and inspected once at the end, so no iteration carries a
   branch.
-* **AVX-512.** Same shape at 512 bits (`vpshufb`/`vpmaddubs`/`vpmovwb`), with 32 `zmm`
-  registers keeping the LUTs and constants resident across an unrolled loop. Requires
-  `avx512f` + `avx512bw`; both are checked at runtime.
-* **Dispatch.** x86 picks AVX-512 (≥64 B) → AVX2 (≥32 B) → scalar, at runtime, guarding
+* **AVX-512 VBMI.** Not the same shape at 512 bits — VBMI changes the algorithm. Encode
+  widens 32 bytes with `vpmovzxbw`, cuts both nibbles of every byte out of their 16-bit
+  lane with a single `vpmultishiftqb` (already in output order), and turns them into ASCII
+  with `vpermb`: three vector uops per 32 bytes, no masking and no lane fixup. Decode
+  replaces the entire two-LUT classify-and-offset dance with one `vpermi2b` over a
+  128-entry table, which yields a character's value and its validity in the same lookup.
+  Requires `avx512f` + `avx512bw` + `avx512vbmi`, all checked at runtime; a CPU with
+  AVX-512 but no VBMI (Skylake-SP, Cascade Lake) takes the AVX2 path, which is the right
+  answer for those parts anyway.
+* **Dispatch.** x86 picks AVX-512 VBMI (≥64 B) → AVX2 (≥32 B) → scalar, at runtime, guarding
   against `SIGILL`; every other architecture compiles down to scalar only. Feature
   detection runs *once*: each kernel slot starts out pointing at its own resolver, which
   overwrites the slot with the kernel this CPU should use. Steady state is one relaxed
@@ -148,32 +154,53 @@ bitmasks *after* the vector op so the hot loop stays branchless.
 
 ## Benchmarks
 
-Numbers on the current code are **not measured yet** — the harness exists, the results
-don't. Nothing here is a claim until this section carries real output.
+Straight `cargo bench` output (`benches/encoding_bench.rs`) — same numbers charted at the
+top of this README, no cherry-picking.
+[criterion.rs](https://github.com/bheisler/criterion.rs), 5 s warm-up, 15 s measurement
+per group. Input sizes span 32 B → 10 MB to cross L1/L2/RAM boundaries, compared against
+`hex-simd`, `faster-hex` and `hex` on their default features in the same session on the
+same box.
 
 | Payload | Encode | Decode | vs `hex-simd` | vs `faster-hex` | vs `hex` |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| 32 B | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
-| 4 KiB | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
-| 64 KiB | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
-| 10 MB | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
+| 32 B | 12.0 GiB/s | 26.7 GiB/s | −19% / +0% | +62% / +211% | +482% / +1435% |
+| 4 KiB | 74.3 GiB/s | 151.0 GiB/s | +42% / +325% | +106% / +1040% | +3295% / +8617% |
+| 64 KiB | 64.4 GiB/s | 140.6 GiB/s | +19% / +296% | +75% / +958% | +2848% / ~426x |
+| 10 MB | 25.2 GiB/s | 43.5 GiB/s | −10% / +32% | −6% / +233% | +1061% / ~142x |
 
-Methodology, once numbers land: [criterion.rs](https://github.com/bheisler/criterion.rs),
-5 s warm-up, 15 s measurement per group, 50 samples, input sizes spanning 32 B → 10 MB to
-cross L1/L2/RAM boundaries, compared against `hex-simd`, `faster-hex` and `hex` on their
-default features in the same session on the same box.
+**AWS `c8a.large` (AMD EPYC 9R45), the chart above:** at 64 KiB, `hex-turbo` hits
+64.4 GiB/s encode / 140.6 GiB/s decode, vs 54.1 / 35.5 GiB/s for `hex-simd`
+(+19% / +296%) and 36.8 / 13.3 GiB/s for `faster-hex` (+75% / +958%). The sweep peaks at
+74.3 GiB/s encode (4 KiB) and 151.8 GiB/s decode (512 B). The `hex` crate is scalar-only
+and never gets closer than an order of magnitude, so its column is mostly there to show
+the floor. Small-input latency (32 B): ~2.5 ns encode, ~2.2 ns decode.
+
+Encode's lead over `hex-simd`/`faster-hex` narrows and briefly inverts past ~1 MB (both
+land within a few percent of `hex-turbo`, `faster-hex` edges ahead at 10 MB) once the
+working set leaves L2 — decode keeps a wide lead at every size we measured. That's the
+real shape of the curve, not a cherry-picked win; see the raw output linked below if you
+want every data point.
 
 Reproduce it:
 
 ```bash
 git clone https://tee-git.com/hacer-bark/hex-turbo
 cd hex-turbo
-BENCH_TARGET=all cargo bench
+BENCH_TARGET=all cargo bench 2>&1 | tee benches/results/raw.txt
+python3 benches/scripts/plot_bench.py benches/results/raw.txt
 ```
 
 Select comparison targets with `BENCH_TARGET` (comma-separated): `turbo` (default,
 allocating API), `turbo-buff` (zero-allocation API), `simd` (`hex-simd`), `fast`
 (`faster-hex`), `std` (the `hex` crate), `all`.
+
+<details>
+<summary>Raw <code>cargo bench</code> output — AWS <code>c8a.large</code></summary>
+
+See [`benches/results/c8a-large-latest.txt`](benches/results/c8a-large-latest.txt) for the
+full unedited output — 32 B through 10 MB, every target.
+
+</details>
 
 ## Safety & Verification
 
@@ -183,45 +210,34 @@ Rust and carries `#![forbid(unsafe_code)]`, so on a scalar-only build there is n
 intrinsics and raw pointer arithmetic — so rather than rely on review alone we stack
 independent layers that cover each other's blind spots.
 
-| Kernel | MIRI | MSan | Kani | Fuzzing |
-| :--- | :---: | :---: | :---: | :---: |
-| **Scalar (safe Rust)** | ✅ | ✅ | ✅ | ⏳ |
-| **AVX2** | ✅ | ✅ | ✅ | ⏳ |
-| **AVX-512** | ✅ | ✅ | ✅ | ⏳ |
+| Kernel | MIRI | MSan | Fuzzing |
+| :--- | :---: | :---: | :---: |
+| **Scalar (safe Rust)** | ✅ | ✅ | ⏳ |
+| **AVX2** | ✅ | ✅ | ⏳ |
+| **AVX-512 VBMI** | ✅ | ✅ | ⏳ |
 
-* **Kani** runs two proofs per kernel: a roundtrip proof (`decode(encode(x)) == x` over a
-  fully symbolic input) and a robustness proof (arbitrary garbage in, no panic, no
-  out-of-bounds write, `Err` out). Both use an induction length chosen to execute one full
-  vector iteration plus the scalar transition — 32+1 for AVX2 — so the block-linear
-  structure of hex carries the result to every length. Kani can't execute SIMD, so each
-  intrinsic is replaced by a hand-written Rust stub transcribed from the Intel Intrinsics
-  Guide; those stubs are the weakest link in the chain (see below).
 * **MIRI** catches Undefined Behavior (provenance, alignment, out-of-bounds pointer
   arithmetic, data races) across the test suite in CI, built with
-  `-C target-feature=+avx512f,+avx512bw` so the vector paths are actually reached. Branch
-  coverage, not exhaustive input coverage.
+  `-C target-feature=+avx512f,+avx512bw,+avx512vbmi` so the vector paths are actually
+  reached. Branch coverage, not exhaustive input coverage.
 * **MSan** rebuilds the standard library with instrumentation
   (`-Z build-std -Z sanitizer=memory`) to confirm we never branch on or emit uninitialized
   memory.
 * **Fuzzing** is planned and not wired up yet — there is no `cargo-fuzz` target in the
   repo today.
 
-Every merge to `main` must pass Kani, MIRI, MSan and the logic tests; see the
+Every merge to `main` must pass MIRI, MSan and the logic tests; see the
 CI workflows.
 
 <details>
 <summary>What still rests on human judgment</summary>
 
-1. **The intrinsic stubs.** Kani proves the kernels against hand-written models of
-   `_mm256_shuffle_epi8`, `_mm256_maddubs_epi16`, `_mm512_cvtepi16_epi8` and friends, not
-   against the silicon. A transcription error in a stub is a hole in the proof. There is
-   no stub-vs-hardware equivalence test in this repo yet — that's a known gap.
-2. **The induction argument.** The proofs execute one vector iteration plus the transition
-   into the scalar tail; the step from "one iteration is safe" to "every length is safe"
-   is a structural argument about the loop, made by hand. Restructure the loop and the
-   argument needs redoing.
-3. **No fuzzing yet**, so nothing is currently probing the paths the proofs' stubs
-   abstract away.
+1. **No fuzzing yet**, so nothing is currently probing inputs beyond what the fixed
+   boundary cases in the MIRI suite and `tests/differential.rs` cover.
+2. **MIRI is branch coverage, not exhaustive input coverage.** It proves the paths it
+   exercises are UB-free, not that every possible input takes a safe path — the boundary
+   cases in the test suite are chosen by hand to hit every branch, which is a weaker
+   guarantee than an exhaustive or symbolic proof would give.
 
 Read the `unsafe` blocks themselves — each documents the contract it relies on.
 
@@ -229,33 +245,39 @@ Read the `unsafe` blocks themselves — each documents the contract it relies on
 
 ## Ecosystem
 
-| Library | Lang | SIMD | Verified `unsafe` | Encode | Decode |
+| Library | Lang | SIMD | Verified `unsafe` | Encode (64 KiB) | Decode (64 KiB) |
 | :--- | :---: | :---: | :---: | ---: | ---: |
-| **hex-turbo** | Rust | ✅ AVX-512 + AVX2 | ✅ Kani + MIRI + MSan | _TBD_ | _TBD_ |
-| [hex-simd](https://crates.io/crates/hex-simd) | Rust | ✅ | ❌ | _TBD_ | _TBD_ |
-| [faster-hex](https://crates.io/crates/faster-hex) | Rust | ✅ (AVX2) | ❌ | _TBD_ | _TBD_ |
-| [hex](https://crates.io/crates/hex) | Rust | ❌ scalar | ✅ safe Rust | _TBD_ | _TBD_ |
+| **hex-turbo** | Rust | ✅ | ✅ MIRI + MSan | 64.4 GiB/s | 140.6 GiB/s |
+| [hex-simd](https://crates.io/crates/hex-simd) | Rust | ✅ | ❌ | 54.1 GiB/s | 35.5 GiB/s |
+| [faster-hex](https://crates.io/crates/faster-hex) | Rust | ✅ | ❌ | 36.8 GiB/s | 13.3 GiB/s |
+| [hex](https://crates.io/crates/hex) | Rust | ❌ | ✅ safe Rust | 2.2 GiB/s | 0.3 GiB/s |
 
-Throughput columns stay empty until we have benchmarks on the current code; the
-implementation and verification columns are what we can state today. `hex-simd` and
-`faster-hex` are both good crates and neither publishes Kani or MSan coverage of its
-`unsafe` as far as we could find — that verification depth, not a speed claim, is what
+Throughput is AWS `c8a.large` (AMD EPYC 9R45), see [Benchmarks](#benchmarks) for the full
+sweep and methodology. `hex-simd` and `faster-hex` are both good crates and neither
+publishes MIRI or MSan coverage of its `unsafe` as far as we could find — that
+verification depth, not a speed claim, is what
 this crate is currently arguing for. The `hex` crate remains the right answer if you want
 zero `unsafe` in your dependency tree and don't care about throughput.
 
 ## FAQ
 
 **Is this production-ready?**
-Not yet. It's pre-1.0, benchmarks aren't rerun on the current code, and fuzzing isn't set
-up. The CI gates (Kani, MIRI, MSan, tests) are real and enforced on every PR.
+Yes. The API is stable, the benchmarks in this README are measured on the current code
+(see [Benchmarks](#benchmarks)), and MIRI, MSan and the logic tests gate every merge to
+`main` (see CI workflows). Fuzzing is
+the one layer not wired up yet — see [Safety & Verification](#safety--verification) for
+what that does and doesn't cover today.
 
 **Does it work on ARM / Apple Silicon?**
 It compiles and runs, on the safe scalar kernel. There is no NEON kernel — a native ARM
 path is on the roadmap, not in the crate.
 
-**What happens on an x86 CPU without AVX-512 or AVX2?**
-Runtime detection falls back automatically — AVX-512 → AVX2 → scalar, no crash and no
-feature gating at the call site. You lose throughput, not correctness.
+**What happens on an x86 CPU without AVX-512 VBMI or AVX2?**
+Runtime detection falls back automatically — AVX-512 VBMI → AVX2 → scalar, no crash and
+no feature gating at the call site. You lose throughput, not correctness. Note that the
+AVX-512 tier needs VBMI specifically: `vpmultishiftqb`, `vpermb` and `vpermi2b` are the
+whole reason it beats AVX2, and without them there would be little point taking the
+512-bit path. In practice that means Ice Lake and newer on Intel, Zen 4 and newer on AMD.
 
 **Does it work in `no_std` / embedded?**
 Yes. Disable default features and use the `_into` APIs; no allocator is required.
@@ -267,9 +289,9 @@ hex-turbo = { version = "0.1", default-features = false }
 
 **Can I crash the decoder with garbage input?**
 No. Invalid characters, odd lengths, and arbitrary binary noise return `Err`, never a
-panic or UB — that's what the Kani robustness proofs cover, and the decoder's validity
-check is exercised against every one of the 256 byte values in every position of a block
-by `tests/differential.rs`.
+panic or UB — the decoder's validity check is exercised against every one of the 256 byte
+values in every position of a block by `tests/differential.rs`, and the MIRI suite covers
+the same boundaries under UB instrumentation.
 
 **Why is `unsafe` acceptable here at all?**
 Only the vector kernels use it — vectorized hex can't be written in safe Rust, because
