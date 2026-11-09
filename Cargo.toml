@@ -1,31 +1,24 @@
 [package]
 name = "hex-turbo"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.89"
-readme = "README.md"
 authors = ["Hacer-Bark <hacer.bark@proton.me>"]
-license = "0BSD"
-description = "A hex engine that peaks past 150 GiB/s, with its unsafe SIMD checked by MIRI and MSan."
-repository = "https://tee-git.com/hacer-bark/hex-turbo"
+license = "0BSD OR Apache-2.0"
+description = "A hex engine that peaks past 150 GiB/s, with Kani-proven SIMD memory accesses"
 documentation = "https://docs.rs/hex-turbo"
-keywords = ["hex", "simd", "avx512-vbmi", "performance", "encoding"]
+keywords = ["hex", "simd", "avx512-vbmi", "avx2", "encoding"]
 categories = ["encoding", "hardware-support", "no-std", "web-programming"]
-exclude = ["benches/scripts/", "benches/results/"]
+include = ["/src", "/LICENSE-*", "/README.md"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
-default = ["std", "simd"]
-
-# Core
+default = ["std"]
 std = []
 unstable = []
-
-# x86/x86_64 SIMD kernels.
-avx2 = ["std"]
-avx512-vbmi = ["std"]
-
-# Convenience meta-feature: every x86 SIMD kernel at once.
-simd = ["avx2", "avx512-vbmi"]
 
 [dev-dependencies]
 rand = "0.10"
@@ -41,6 +34,8 @@ unused = { level = "deny", priority = -1 }
 missing_docs = "deny"
 missing_debug_implementations = "deny"
 unreachable_pub = "deny"
+unsafe_code = "deny"
+unexpected_cfgs = { level = "deny", check-cfg = ['cfg(kani)', 'cfg(docsrs)'] }
 
 [lints.clippy]
 all = { level = "deny", priority = -1 }
@@ -54,7 +49,10 @@ todo = "deny"
 unimplemented = "deny"
 dbg_macro = "deny"
 exit = "deny"
+# Contradicts rustc's unreachable_pub.
 redundant_pub_crate = "allow"
+# Requires `repository`; there is no public one yet.
+cargo_common_metadata = "allow"
 
 [lints.rustdoc]
 all = { level = "deny", priority = -1 }
