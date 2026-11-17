@@ -142,6 +142,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1c133bc6a41be0d194c306b5506d15e6feeea7b1d6604bd3f8310dfb2ca96486"
 
 [[package]]
+name = "cpu-dispatch"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1cb1dfc8b2e54db7502c6eb8f43aeef784489402b081334a25cb0de668fdbc9a"
+
+[[package]]
 name = "cpufeatures"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -366,6 +372,7 @@ dependencies = [
 name = "hex-turbo"
 version = "0.4.0"
 dependencies = [
+ "cpu-dispatch",
  "criterion",
  "faster-hex",
  "hex",

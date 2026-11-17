@@ -5,10 +5,10 @@
 //! derives its nibble from two nibble lookups, and folds validity across the
 //! whole input with `vpminub`, tested once after the loops.
 
-use super::x86::{NtFence, load128, load256, prefetch, store128, store256, stream256};
 use super::{window, window_mut};
-use crate::cpu::kernel;
 use crate::{Config, Error, scalar};
+use cpu_dispatch::x86::{prefetch_t0, stream256_with};
+use cpu_dispatch::{kernel, load, store};
 
 #[cfg(target_arch = "x86")]
 use core::arch::x86::{
@@ -96,7 +96,7 @@ const fn prefetched(input_len: usize, blocks: usize) -> usize {
 #[inline]
 #[target_feature(enable = "avx2")]
 fn encode_table(config: Config) -> __m256i {
-    load256(if config.uppercase {
+    load(if config.uppercase {
         &TABLE_UPPER
     } else {
         &TABLE_LOWER
@@ -109,7 +109,7 @@ fn encode_table(config: Config) -> __m256i {
 #[inline]
 #[target_feature(enable = "avx2")]
 fn encode16(table: __m256i, src: &[u8; 16]) -> __m256i {
-    let w = _mm256_cvtepu8_epi16(load128(src));
+    let w = _mm256_cvtepu8_epi16(load(src));
     // `vpshufb` ignores index bits 4-6 but zeroes on bit 7, so mask both nibbles.
     let idx = _mm256_and_si256(
         _mm256_or_si256(_mm256_slli_epi16::<8>(w), _mm256_srli_epi16::<4>(w)),
@@ -125,37 +125,28 @@ fn encode16(table: __m256i, src: &[u8; 16]) -> __m256i {
 #[target_feature(enable = "avx2")]
 fn encode32(table: __m256i, src: &[u8; 32], dst: &mut [u8; 64]) {
     let mask = _mm256_set1_epi8(0x0F);
-    let v = load256(src);
+    let v = load(src);
     let lo = _mm256_shuffle_epi8(table, _mm256_and_si256(v, mask));
     let hi = _mm256_shuffle_epi8(table, _mm256_and_si256(_mm256_srli_epi16::<4>(v), mask));
 
     // `vpunpck` works within 128-bit lanes; `vperm2i128` repairs the split.
     let a = _mm256_unpacklo_epi8(hi, lo);
     let b = _mm256_unpackhi_epi8(hi, lo);
-    store256(window_mut(dst, 0), _mm256_permute2x128_si256::<0x20>(a, b));
-    store256(window_mut(dst, 32), _mm256_permute2x128_si256::<0x31>(a, b));
+    store(window_mut(dst, 0), _mm256_permute2x128_si256::<0x20>(a, b));
+    store(window_mut(dst, 32), _mm256_permute2x128_si256::<0x31>(a, b));
 }
 
-/// [`BLOCK`] bytes -> `2 * BLOCK` characters, streamed when given a fence.
+/// [`BLOCK`] bytes -> `2 * BLOCK` characters.
 #[inline]
 #[target_feature(enable = "avx2")]
-fn encode_block(
-    table: __m256i,
-    src: &[u8; BLOCK],
-    dst: &mut [u8; 2 * BLOCK],
-    fence: Option<&NtFence>,
-) {
+fn encode_block(table: __m256i, src: &[u8; BLOCK], dst: &mut [u8; 2 * BLOCK]) {
     for (src, out) in src
         .as_chunks::<16>()
         .0
         .iter()
         .zip(dst.as_chunks_mut::<32>().0)
     {
-        let chars = encode16(table, src);
-        match fence {
-            Some(fence) => stream256(fence, out, chars),
-            None => store256(out, chars),
-        }
+        store(out, encode16(table, src));
     }
 }
 
@@ -171,7 +162,7 @@ fn encode<const BLOCKS: bool, const STREAM: bool>(config: Config, input: &[u8], 
     let mut dst = &mut dst[..2 * input.len()];
 
     if BLOCKS {
-        let fence = if STREAM {
+        if STREAM {
             // Every step moves `dst` by a multiple of 32, so it is aligned
             // once, up front.
             let head = ((32 - (dst.as_ptr().addr() & 31)) & 31) / 2;
@@ -179,28 +170,42 @@ fn encode<const BLOCKS: bool, const STREAM: bool>(config: Config, input: &[u8], 
             let (head_dst, rest_dst) = core::mem::take(&mut dst).split_at_mut(2 * head);
             encode_tail(config, head_src, head_dst);
             (input, dst) = (rest, rest_dst);
-            Some(NtFence::new())
-        } else {
-            None
-        };
+        }
 
         let (blocks, rest) = input.as_chunks::<BLOCK>();
         let (block_dst, rest_dst) = core::mem::take(&mut dst).as_chunks_mut::<{ 2 * BLOCK }>();
-        let fence = fence.as_ref();
 
         // The first blocks also prefetch the one `PREFETCH_AHEAD` further on.
         let prefetched = prefetched(input.len(), blocks.len());
-        let (head_src, tail_src) = blocks.split_at(prefetched);
-        let (head_dst, tail_dst) = block_dst.split_at_mut(prefetched);
         let ahead = blocks.get(PREFETCH_AHEAD..).unwrap_or_default();
-        for ((src, out), ahead) in head_src.iter().zip(head_dst).zip(ahead) {
-            for line in ahead.as_chunks::<64>().0 {
-                prefetch(line);
+        if STREAM {
+            let out = block_dst.as_flattened_mut().as_chunks_mut::<32>().0;
+            stream256_with(out, |stream| {
+                for (i, src) in blocks.iter().enumerate() {
+                    if let Some(ahead) = ahead.get(i)
+                        && i < prefetched
+                    {
+                        for line in ahead.as_chunks::<64>().0 {
+                            prefetch_t0(line);
+                        }
+                    }
+                    for src in src.as_chunks::<16>().0 {
+                        stream.push(encode16(table, src));
+                    }
+                }
+            });
+        } else {
+            let (head_src, tail_src) = blocks.split_at(prefetched);
+            let (head_dst, tail_dst) = block_dst.split_at_mut(prefetched);
+            for ((src, out), ahead) in head_src.iter().zip(head_dst).zip(ahead) {
+                for line in ahead.as_chunks::<64>().0 {
+                    prefetch_t0(line);
+                }
+                encode_block(table, src, out);
             }
-            encode_block(table, src, out, fence);
-        }
-        for (src, out) in tail_src.iter().zip(tail_dst) {
-            encode_block(table, src, out, fence);
+            for (src, out) in tail_src.iter().zip(tail_dst) {
+                encode_block(table, src, out);
+            }
         }
         (input, dst) = (rest, rest_dst);
     }
@@ -214,7 +219,7 @@ fn encode<const BLOCKS: bool, const STREAM: bool>(config: Config, input: &[u8], 
     // Without this, a 16..31-byte remainder costs ~8x per byte in scalar.
     if let Some((src, tail)) = rest.split_first_chunk::<16>() {
         let (out, tail_dst) = core::mem::take(&mut rest_dst).split_at_mut(32);
-        store256(window_mut(out, 0), encode16(table, src));
+        store(window_mut(out, 0), encode16(table, src));
         (rest, rest_dst) = (tail, tail_dst);
     }
 
@@ -235,8 +240,9 @@ fn encode_stream(config: Config, input: &[u8], dst: &mut [u8]) {
     encode::<true, true>(config, input, dst);
 }
 
-kernel! { Avx2 =>
+kernel! { "avx2" =>
     /// Encodes `input` into `dst`, which must hold `2 * input.len()` bytes.
+    #[inline]
     pub(crate) fn encode_slice_avx2(config: Config, input: &[u8], dst: &mut [u8]) {
         // An odd `dst` never reaches the streaming stores' alignment, since
         // every step moves it by an even amount, so it stays plain.
@@ -262,9 +268,9 @@ impl DecodeConstants {
     #[target_feature(enable = "avx2")]
     fn new() -> Self {
         Self {
-            lut_hi: load256(&LUT_HI),
-            lut_lo: load256(&LUT_LO),
-            weights: load256(&WEIGHTS),
+            lut_hi: load(&LUT_HI),
+            lut_lo: load(&LUT_LO),
+            weights: load(&WEIGHTS),
             mask: _mm256_set1_epi8(0x0F),
         }
     }
@@ -286,7 +292,7 @@ fn all_valid(valid: __m256i) -> bool {
 #[inline]
 #[target_feature(enable = "avx2")]
 fn decode32(k: &DecodeConstants, src: &[u8; 32]) -> (__m256i, __m256i) {
-    let v = load256(src);
+    let v = load(src);
     let lo = _mm256_and_si256(v, k.mask);
     let hi = _mm256_and_si256(_mm256_srli_epi16::<4>(v), k.mask);
 
@@ -308,7 +314,7 @@ fn decode64(k: &DecodeConstants, src: &[u8; 64], dst: &mut [u8; 32], valid: &mut
     let (r0, a0) = decode32(k, window(src, 0));
     let (r1, a1) = decode32(k, window(src, 32));
     *valid = _mm256_min_epu8(*valid, _mm256_min_epu8(a0, a1));
-    store256(
+    store(
         dst,
         _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi16(r0, r1)),
     );
@@ -344,7 +350,7 @@ fn decode_blocks(
 
     for ((src, out), ahead) in head_src.iter().zip(head_dst).zip(ahead) {
         for line in ahead.as_chunks::<64>().0 {
-            prefetch(line);
+            prefetch_t0(line);
         }
         decode_block(k, src, out, valid);
     }
@@ -382,7 +388,7 @@ fn decode<const BLOCKS: bool>(input: &[u8], dst: &mut [u8]) -> Result<(), Error>
             _mm256_castsi256_si128(pairs),
             _mm256_extracti128_si256::<1>(pairs),
         );
-        store128(out, packed);
+        store(out, packed);
     }
 
     if !all_valid(valid) {
@@ -401,8 +407,9 @@ fn decode_long(input: &[u8], dst: &mut [u8]) -> Result<(), Error> {
     decode::<true>(input, dst)
 }
 
-kernel! { Avx2 =>
+kernel! { "avx2" =>
     /// Decodes `input` into `dst`, which must hold `input.len() / 2` bytes.
+    #[inline]
     pub(crate) fn decode_slice_avx2(input: &[u8], dst: &mut [u8]) -> Result<(), Error> {
         if input.len() >= BLOCK {
             decode_long(input, dst)

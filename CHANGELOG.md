@@ -8,6 +8,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Pre-1.0, a minor bump (`0.x`) is where breaking changes land; patch releases stay
 compatible.
 
+## Unreleased
+
+### Changed
+
+* **MSRV is now 1.93**, up from 1.89.
+* **The crate is `#![forbid(unsafe_code)]` on every target.** Detection, kernel
+  entry, vector loads and stores, prefetches and streaming stores now come from
+  [`cpu-dispatch`](https://crates.io/crates/cpu-dispatch) 0.1.1, a dependency
+  on x86 / x86-64 only. Its Kani proofs replace this crate's own; the kernels are
+  unchanged.
+
 ## 0.4.0
 
 ### Changed (breaking)

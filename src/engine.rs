@@ -3,7 +3,7 @@
 use crate::{Error, scalar};
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-use crate::{cpu, simd};
+use crate::simd;
 
 /// What the kernels need to know: the case they encode to.
 #[derive(Debug, Clone, Copy)]
@@ -200,12 +200,12 @@ impl Engine {
         {
             let len = input.len();
             if len >= 64
-                && let Some(vbmi) = cpu::Avx512Vbmi::get()
+                && let Some(vbmi) = simd::Avx512Vbmi::get()
             {
                 return simd::avx512_vbmi::encode_slice_avx512_vbmi(vbmi, self.config, input, dst);
             }
             if len >= 32
-                && let Some(avx2) = cpu::Avx2::get()
+                && let Some(avx2) = simd::Avx2::get()
             {
                 return simd::avx2::encode_slice_avx2(avx2, self.config, input, dst);
             }
@@ -221,12 +221,12 @@ impl Engine {
         {
             let len = input.len();
             if len >= 64
-                && let Some(vbmi) = cpu::Avx512Vbmi::get()
+                && let Some(vbmi) = simd::Avx512Vbmi::get()
             {
                 return simd::avx512_vbmi::decode_slice_avx512_vbmi(vbmi, input, dst);
             }
             if len >= 32
-                && let Some(avx2) = cpu::Avx2::get()
+                && let Some(avx2) = simd::Avx2::get()
             {
                 return simd::avx2::decode_slice_avx2(avx2, input, dst);
             }
@@ -270,7 +270,7 @@ impl Engine {
     #[cfg(all(feature = "unstable", any(target_arch = "x86", target_arch = "x86_64")))]
     #[must_use]
     pub fn encode_avx2(&self, input: &[u8], dst: &mut [u8]) -> Option<()> {
-        let avx2 = cpu::Avx2::get()?;
+        let avx2 = simd::Avx2::get()?;
         simd::avx2::encode_slice_avx2(avx2, self.config, input, dst);
         Some(())
     }
@@ -289,7 +289,7 @@ impl Engine {
     /// valid hex.
     #[cfg(all(feature = "unstable", any(target_arch = "x86", target_arch = "x86_64")))]
     pub fn decode_avx2(&self, input: &[u8], dst: &mut [u8]) -> Option<Result<usize, Error>> {
-        let avx2 = cpu::Avx2::get()?;
+        let avx2 = simd::Avx2::get()?;
         Some(decode_raw(input, dst, |i, d| {
             simd::avx2::decode_slice_avx2(avx2, i, d)
         }))
@@ -306,7 +306,7 @@ impl Engine {
     #[cfg(all(feature = "unstable", any(target_arch = "x86", target_arch = "x86_64")))]
     #[must_use]
     pub fn encode_avx512_vbmi(&self, input: &[u8], dst: &mut [u8]) -> Option<()> {
-        let vbmi = cpu::Avx512Vbmi::get()?;
+        let vbmi = simd::Avx512Vbmi::get()?;
         simd::avx512_vbmi::encode_slice_avx512_vbmi(vbmi, self.config, input, dst);
         Some(())
     }
@@ -327,7 +327,7 @@ impl Engine {
     /// valid hex.
     #[cfg(all(feature = "unstable", any(target_arch = "x86", target_arch = "x86_64")))]
     pub fn decode_avx512_vbmi(&self, input: &[u8], dst: &mut [u8]) -> Option<Result<usize, Error>> {
-        let vbmi = cpu::Avx512Vbmi::get()?;
+        let vbmi = simd::Avx512Vbmi::get()?;
         Some(decode_raw(input, dst, |i, d| {
             simd::avx512_vbmi::decode_slice_avx512_vbmi(vbmi, i, d)
         }))

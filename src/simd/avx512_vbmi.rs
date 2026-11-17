@@ -6,21 +6,21 @@
 //! over a 128-entry table, which yields a character's value and its validity
 //! in the same lookup.
 
-use super::x86::{NtFence, load256, load512, prefetch, store256, store512, stream256};
-use super::{window, window_mut};
-use crate::cpu::kernel;
+use super::window;
 use crate::{Config, Error, scalar};
+use cpu_dispatch::x86::{prefetch_t0, stream256_with};
+use cpu_dispatch::{kernel, load, store};
 
 #[cfg(target_arch = "x86")]
 use core::arch::x86::{
-    __m512i, _mm512_cvtepi16_epi8, _mm512_cvtepu8_epi16, _mm512_maddubs_epi16, _mm512_movepi8_mask,
-    _mm512_multishift_epi64_epi8, _mm512_or_si512, _mm512_permutex2var_epi8,
+    __m256i, __m512i, _mm512_cvtepi16_epi8, _mm512_cvtepu8_epi16, _mm512_maddubs_epi16,
+    _mm512_movepi8_mask, _mm512_multishift_epi64_epi8, _mm512_or_si512, _mm512_permutex2var_epi8,
     _mm512_permutexvar_epi8,
 };
 #[cfg(target_arch = "x86_64")]
 use core::arch::x86_64::{
-    __m512i, _mm512_cvtepi16_epi8, _mm512_cvtepu8_epi16, _mm512_maddubs_epi16, _mm512_movepi8_mask,
-    _mm512_multishift_epi64_epi8, _mm512_or_si512, _mm512_permutex2var_epi8,
+    __m256i, __m512i, _mm512_cvtepi16_epi8, _mm512_cvtepu8_epi16, _mm512_maddubs_epi16,
+    _mm512_movepi8_mask, _mm512_multishift_epi64_epi8, _mm512_or_si512, _mm512_permutex2var_epi8,
     _mm512_permutexvar_epi8,
 };
 
@@ -99,21 +99,22 @@ fn decode_tail(src: &[u8], dst: &mut [u8]) -> Result<(), Error> {
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
 fn encode32(table: __m512i, ctl: __m512i, src: &[u8; 32]) -> __m512i {
-    let widened = _mm512_cvtepu8_epi16(load256(src));
+    let widened = _mm512_cvtepu8_epi16(load(src));
     let nibbles = _mm512_multishift_epi64_epi8(ctl, widened);
     _mm512_permutexvar_epi8(nibbles, table)
 }
 
-kernel! { Avx512Vbmi =>
+kernel! { "avx512f", "avx512bw", "avx512vbmi" =>
     /// Encodes `input` into `dst`, which must hold `2 * input.len()` bytes.
+    #[inline]
     pub(crate) fn encode_slice_avx512_vbmi(config: Config, input: &[u8], dst: &mut [u8]) {
-        let table = load512(if config.uppercase { &TABLE_UPPER } else { &TABLE_LOWER });
-        let ctl = load512(&MULTISHIFT_CTL);
+        let table: __m512i = load(if config.uppercase { &TABLE_UPPER } else { &TABLE_LOWER });
+        let ctl: __m512i = load(&MULTISHIFT_CTL);
         let dst = &mut dst[..2 * input.len()];
 
         let encode_block = |src: &[u8; ENC_BLOCK], dst: &mut [u8; 2 * ENC_BLOCK]| {
             for (src, out) in src.as_chunks::<32>().0.iter().zip(dst.as_chunks_mut::<64>().0) {
-                store512(out, encode32(table, ctl, src));
+                store(out, encode32(table, ctl, src));
             }
         };
 
@@ -132,7 +133,7 @@ kernel! { Avx512Vbmi =>
 
             for ((src, out), ahead) in head_src.iter().zip(head_dst).zip(ahead) {
                 for line in ahead.as_chunks::<64>().0 {
-                    prefetch(line);
+                    prefetch_t0(line);
                 }
                 encode_block(src, out);
             }
@@ -144,7 +145,7 @@ kernel! { Avx512Vbmi =>
         let (steps, rest) = rest.as_chunks::<32>();
         let (step_dst, rest_dst) = rest_dst.as_chunks_mut::<64>();
         for (src, out) in steps.iter().zip(step_dst) {
-            store512(out, encode32(table, ctl, src));
+            store(out, encode32(table, ctl, src));
         }
 
         if !rest.is_empty() {
@@ -165,7 +166,7 @@ struct DecodeConstants {
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
 fn decode64(k: &DecodeConstants, src: &[u8; 64]) -> (__m512i, __m512i) {
-    let chars = load512(src);
+    let chars: __m512i = load(src);
     let values = _mm512_permutex2var_epi8(k.lut_lo, chars, k.lut_hi);
     (
         _mm512_maddubs_epi16(values, k.weights),
@@ -173,45 +174,36 @@ fn decode64(k: &DecodeConstants, src: &[u8; 64]) -> (__m512i, __m512i) {
     )
 }
 
-/// [`DEC_BLOCK`] characters -> `DEC_BLOCK / 2` bytes, streamed when given a
-/// fence. One mask test per block; LLVM contracts the evidence ORs into
-/// `vpternlog`.
+/// [`DEC_BLOCK`] characters -> `DEC_BLOCK / 2` bytes in four vectors, or
+/// `None` if any character is invalid. One mask test per block; LLVM
+/// contracts the evidence ORs into `vpternlog`.
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
-fn decode_block(
-    k: &DecodeConstants,
-    src: &[u8; DEC_BLOCK],
-    dst: &mut [u8; DEC_BLOCK / 2],
-    fence: Option<&NtFence>,
-) -> Result<(), Error> {
+fn decode_block(k: &DecodeConstants, src: &[u8; DEC_BLOCK]) -> Option<[__m256i; 4]> {
     let (p0, s0) = decode64(k, window(src, 0));
     let (p1, s1) = decode64(k, window(src, 64));
     let (p2, s2) = decode64(k, window(src, 128));
     let (p3, s3) = decode64(k, window(src, 192));
 
     let bad = _mm512_or_si512(_mm512_or_si512(s0, s1), _mm512_or_si512(s2, s3));
-    if _mm512_movepi8_mask(bad) != 0 {
-        return Err(Error::InvalidCharacter);
-    }
-
-    for (n, pairs) in [p0, p1, p2, p3].into_iter().enumerate() {
-        let out = window_mut(dst, 32 * n);
-        let bytes = _mm512_cvtepi16_epi8(pairs);
-        match fence {
-            Some(fence) => stream256(fence, out, bytes),
-            None => store256(out, bytes),
-        }
-    }
-    Ok(())
+    (_mm512_movepi8_mask(bad) == 0).then(|| {
+        [
+            _mm512_cvtepi16_epi8(p0),
+            _mm512_cvtepi16_epi8(p1),
+            _mm512_cvtepi16_epi8(p2),
+            _mm512_cvtepi16_epi8(p3),
+        ]
+    })
 }
 
-kernel! { Avx512Vbmi =>
+kernel! { "avx512f", "avx512bw", "avx512vbmi" =>
     /// Decodes `input` into `dst`, which must hold `input.len() / 2` bytes.
+    #[inline]
     pub(crate) fn decode_slice_avx512_vbmi(input: &[u8], dst: &mut [u8]) -> Result<(), Error> {
         let k = DecodeConstants {
-            lut_lo: load512(window(&DECODE_TABLE, 0)),
-            lut_hi: load512(window(&DECODE_TABLE, 64)),
-            weights: load512(&WEIGHTS),
+            lut_lo: load(window(&DECODE_TABLE, 0)),
+            lut_hi: load(window(&DECODE_TABLE, 64)),
+            weights: load(&WEIGHTS),
         };
         let mut input = input;
         let mut dst = &mut dst[..input.len() / 2];
@@ -230,13 +222,20 @@ kernel! { Avx512Vbmi =>
         let (blocks, rest) = input.as_chunks::<DEC_BLOCK>();
         let (block_dst, rest_dst) = dst.as_chunks_mut::<{ DEC_BLOCK / 2 }>();
         if stream {
-            let fence = NtFence::new();
-            for (src, out) in blocks.iter().zip(block_dst) {
-                decode_block(&k, src, out, Some(&fence))?;
-            }
+            let out = block_dst.as_flattened_mut().as_chunks_mut::<32>().0;
+            stream256_with(out, |stream| {
+                blocks.iter().try_for_each(|src| {
+                    decode_block(&k, src)?.into_iter().for_each(|v| stream.push(v));
+                    Some(())
+                })
+            })
+            .ok_or(Error::InvalidCharacter)?;
         } else {
             for (src, out) in blocks.iter().zip(block_dst) {
-                decode_block(&k, src, out, None)?;
+                let bytes = decode_block(&k, src).ok_or(Error::InvalidCharacter)?;
+                for (out, v) in out.as_chunks_mut::<32>().0.iter_mut().zip(bytes) {
+                    store(out, v);
+                }
             }
         }
 
@@ -247,7 +246,7 @@ kernel! { Avx512Vbmi =>
             if _mm512_movepi8_mask(evidence) != 0 {
                 return Err(Error::InvalidCharacter);
             }
-            store256(out, _mm512_cvtepi16_epi8(pairs));
+            store(out, _mm512_cvtepi16_epi8(pairs));
         }
 
         if !rest.is_empty() {

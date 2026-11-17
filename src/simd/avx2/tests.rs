@@ -1,7 +1,7 @@
 //! AVX2 hardware tests. Each skips on CPUs without AVX2.
 
 use super::*;
-use crate::cpu::Avx2;
+use crate::simd::Avx2;
 use crate::simd::testutil::{
     CONFIGS, bytes, check_decode, check_encode, check_rejects_invalid, oracle_encode,
 };

@@ -5,9 +5,10 @@
 [![License](https://img.shields.io/crates/l/hex-turbo)](https://crates.io/crates/hex-turbo)
 
 A hex codec for Rust that peaks past 150 GiB/s (decoding at 512 B on an AMD EPYC 9R45,
-see [Benchmarks](#benchmarks)). The SIMD kernels are safe Rust: CPU features are proven
-by detection tokens, and every vector load and store is a fixed-size move whose memory
-access the Kani model checker proves exact. No runtime dependencies.
+see [Benchmarks](#benchmarks)). The crate is `#![forbid(unsafe_code)]`: detection
+tokens, kernel entry and every vector move come from
+[`cpu-dispatch`](https://crates.io/crates/cpu-dispatch), whose fixed-size moves the Kani
+model checker proves exact. That is its only runtime dependency, and only on x86.
 
 ## Quick Start
 
@@ -100,26 +101,23 @@ the source tree, under `benches/results/`.
 
 ## Safety & Verification
 
-Safety comes first, then performance, then convenience. The kernels are safe Rust, and
-their `unsafe` is confined to two places that don't depend on kernel logic:
+Safety comes first, then performance, then convenience. The crate is
+`#![forbid(unsafe_code)]`; its `unsafe` lives in
+[`cpu-dispatch`](https://crates.io/crates/cpu-dispatch), in two places that don't depend
+on kernel logic:
 
-* **Entering a kernel** (`src/cpu/`). A kernel takes a tier token (`Avx2`, `Avx512Vbmi`)
-  that exists only where the target enables the tier's features or CPUID reports them
-  (with the OS's XCR0 state), so calling it can't hit an illegal instruction.
-* **Moving vectors** (`src/simd/x86.rs`). Loads and stores take arrays exactly a vector
-  wide, which the compiler checks; streaming stores check their alignment and otherwise
-  fall back to a plain store, and are fenced on drop.
+* **Entering a kernel.** A kernel takes a token (`Cpu<{ features!("avx2") }>`) that
+  exists only where the target enables its features or CPUID reports them (with the OS's
+  XCR0 state), so calling it can't hit an illegal instruction.
+* **Moving vectors.** Loads and stores take arrays exactly a vector wide, which the
+  compiler checks; streaming stores check their alignment and otherwise fall back to a
+  plain store, and are fenced before the buffer is released.
 
 Everything else indexes its buffers like any safe code, so an off-by-one panics instead of
 corrupting memory. That leaves the moves as the only memory accesses the compiler can't
-check, and **Kani proves every one of them** (`src/simd/x86/verify.rs`): for any
-contents, each reads or writes exactly its array and moves the bytes it claims, and each
-streaming store is proven aligned, or else it takes the plain-store fallback. The whole
-suite runs in under a minute:
-
-```bash
-cargo kani -Z stubbing --lib
-```
+check, and **Kani proves every one of them** in `cpu-dispatch`: for any contents, each
+reads or writes exactly its array and moves the bytes it claims, and each streaming store
+is proven aligned, or else it takes the plain-store fallback.
 
 Correctness, as opposed to memory safety, is covered by tests and fuzzing. Each kernel's
 output is compared with the `hex` crate at every length through every tier and both
@@ -130,14 +128,13 @@ crate.
 <details>
 <summary>What isn't covered</summary>
 
-* **Kani can't run the streaming instructions**, so their proofs use models transcribed
-  line by line from the Intel Intrinsics Guide; the streaming model also asserts the
-  alignment the guide's description requires. `models_match_hardware` compares the
-  models with the real instructions.
+* **Kani can't run the streaming instructions**, so `cpu-dispatch` proves them against
+  models transcribed line by line from the Intel Intrinsics Guide, and tests the models
+  against the real instructions.
 * **Prefetches** aren't proven. They take a reference to an in-bounds cache line, and
   PREFETCHh is a hint that doesn't affect program behavior (Intel SDM Vol. 2B).
-* **Kernel entry** rests on feature detection (CPUID and XGETBV, per the Intel SDM), which
-  is reviewed and tested, not proven.
+* **Kernel entry** trusts the CPU: `cpu-dispatch` proves detection sound for any CPUID and
+  XCR0 values, not that a CPU reports its features truthfully.
 * **The kernels' logic** isn't proven. A bug there means a panic or wrong output, never
   memory corruption.
 
@@ -152,10 +149,9 @@ crate targets x86 with AVX2 or AVX-512 VBMI; everything else runs the scalar ker
 the whole reason it beats AVX2. A CPU with AVX-512 but no VBMI (Skylake-SP, Cascade Lake)
 takes the AVX2 path. VBMI means Ice Lake and newer on Intel, Zen 4 and newer on AMD.
 
-**Where is the `unsafe`?** Only in CPU feature detection, the intrinsic calls behind the
-kernel tokens, and the array-sized loads, stores and prefetches (`src/cpu/`,
-`src/simd/x86.rs`); the kernels are safe code. On non-x86 targets the crate is
-`#![forbid(unsafe_code)]`.
+**Where is the `unsafe`?** Not in this crate, which is `#![forbid(unsafe_code)]`. CPU
+feature detection, kernel entry and the array-sized loads, stores and prefetches come from
+`cpu-dispatch`.
 
 **Can I pick the kernel at build time?** Enable the features: with
 `-C target-cpu=native` or `-C target-feature=+avx512f,+avx512bw,+avx512vbmi`, that tier is
@@ -164,7 +160,7 @@ used without detection, and the tiers below it are never selected.
 **What about CPUs without AVX2?** Runtime detection falls back to the scalar kernel. It's
 slower, but never unsafe.
 
-**Do you support `serde`?** No, to keep the dependency tree empty. Wrap the slice APIs in
+**Do you support `serde`?** No, to keep the dependency tree minimal. Wrap the slice APIs in
 your own `serialize_with` / `deserialize_with` if you need it.
 
 ## License

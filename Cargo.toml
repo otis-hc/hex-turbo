@@ -2,7 +2,7 @@
 name = "hex-turbo"
 version = "0.4.0"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.93"
 authors = ["Hacer-Bark <hacer.bark@proton.me>"]
 license = "0BSD OR Apache-2.0"
 description = "A hex engine that peaks past 150 GiB/s, with Kani-proven SIMD memory accesses"
@@ -19,6 +19,9 @@ rustdoc-args = ["--cfg", "docsrs"]
 default = ["std"]
 std = []
 unstable = []
+
+[target.'cfg(any(target_arch = "x86", target_arch = "x86_64"))'.dependencies]
+cpu-dispatch = { version = "0.1.1", default-features = false }
 
 [dev-dependencies]
 rand = "0.10"
