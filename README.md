@@ -50,7 +50,7 @@ assert_eq!(&dec_buf[..dec_len], input);
 
 ```toml
 [dependencies]
-hex-turbo = { version = "0.5", default-features = false }
+hex-turbo = { version = "0.4", default-features = false }
 ```
 
 ## Benchmarks
