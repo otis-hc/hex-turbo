@@ -8,6 +8,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Pre-1.0, a minor bump (`0.x`) is where breaking changes land; patch releases stay
 compatible.
 
+## 0.5.0
+
+### Fixed
+
+* **Soft-float x86 targets build again.** `x86_64-unknown-none` and `*-uefi`
+  failed to compile against `cpu-dispatch` 0.1.2 and later, which offers its
+  `x86` module only where vector registers may be used; rustc refuses vector
+  target features there anyway. The SIMD kernels now compile under the same
+  gate, and those targets run the scalar kernel. Every other x86 target,
+  `i586` included, keeps runtime dispatch.
+
+### Changed
+
+* **`cpu-dispatch` is required as `0.1.3`**, instead of `0.1.1`. It no longer
+  runs CPUID inside SGX enclaves, where it faults, and makes the streaming
+  writer `!Send`, so a non-temporal store can't escape its fence on another
+  thread.
+* The raw SIMD kernels (`unstable`) are compiled where the SIMD kernels are:
+  on x86, except soft-float targets.
+* `Error` implements `core::error::Error`, so it is an error type under
+  `no_std` too.
+* The published crate includes `tests/`.
+
+### Internal
+
+* The SIMD gate is written once, in `lib.rs`: it picks `simd.rs`, which now
+  holds the per-call kernel choice, or `simd/none.rs`, which always defers to
+  scalar. `engine.rs` has no target cfgs left.
+* Each SIMD kernel imports its intrinsics once, through a `simd::arch` alias,
+  instead of twice behind `x86` / `x86_64` cfgs.
+
 ## 0.4.1
 
 ### Changed

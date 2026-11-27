@@ -13,8 +13,6 @@
 //! Rejected on measurement: mixing table and arithmetic per iteration (decode
 //! -10%) and unrolling decode to eight groups (-29%).
 
-#![forbid(unsafe_code)]
-
 use crate::{Config, Error};
 
 const LOWER_ALPHABET: [u8; 16] = *b"0123456789abcdef";

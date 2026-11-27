@@ -1,6 +1,6 @@
 [package]
 name = "hex-turbo"
-version = "0.4.1"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.93"
 authors = ["Hacer-Bark <hacer.bark@proton.me>"]
@@ -10,7 +10,7 @@ repository = "https://tee-git.com/hacer-bark/hex-turbo"
 documentation = "https://docs.rs/hex-turbo"
 keywords = ["hex", "simd", "avx512-vbmi", "avx2", "encoding"]
 categories = ["encoding", "hardware-support", "no-std", "web-programming"]
-include = ["/src", "/LICENSE-*", "/README.md"]
+include = ["/src", "/tests", "/LICENSE-*", "/README.md"]
 
 [package.metadata.docs.rs]
 all-features = true
@@ -22,7 +22,7 @@ std = []
 unstable = []
 
 [target.'cfg(any(target_arch = "x86", target_arch = "x86_64"))'.dependencies]
-cpu-dispatch = { version = "0.1.1", default-features = false }
+cpu-dispatch = { version = "0.1.3", default-features = false }
 
 [dev-dependencies]
 rand = "0.10"

@@ -6,23 +6,15 @@
 //! over a 128-entry table, which yields a character's value and its validity
 //! in the same lookup.
 
+use super::arch::{
+    __m256i, __m512i, _mm512_cvtepi16_epi8, _mm512_cvtepu8_epi16, _mm512_maddubs_epi16,
+    _mm512_movepi8_mask, _mm512_multishift_epi64_epi8, _mm512_or_si512, _mm512_permutex2var_epi8,
+    _mm512_permutexvar_epi8,
+};
 use super::window;
 use crate::{Config, Error, scalar};
 use cpu_dispatch::x86::{prefetch_t0, stream256_with};
 use cpu_dispatch::{kernel, load, store};
-
-#[cfg(target_arch = "x86")]
-use core::arch::x86::{
-    __m256i, __m512i, _mm512_cvtepi16_epi8, _mm512_cvtepu8_epi16, _mm512_maddubs_epi16,
-    _mm512_movepi8_mask, _mm512_multishift_epi64_epi8, _mm512_or_si512, _mm512_permutex2var_epi8,
-    _mm512_permutexvar_epi8,
-};
-#[cfg(target_arch = "x86_64")]
-use core::arch::x86_64::{
-    __m256i, __m512i, _mm512_cvtepi16_epi8, _mm512_cvtepu8_epi16, _mm512_maddubs_epi16,
-    _mm512_movepi8_mask, _mm512_multishift_epi64_epi8, _mm512_or_si512, _mm512_permutex2var_epi8,
-    _mm512_permutexvar_epi8,
-};
 
 #[cfg(test)]
 mod tests;

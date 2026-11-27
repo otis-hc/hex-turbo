@@ -6,7 +6,8 @@
 //!
 //! The best kernel is picked per call: **AVX-512 VBMI** or **AVX2** on x86 via
 //! runtime detection, and a scalar kernel in safe Rust everywhere else.
-//! `no_std` is supported.
+//! `no_std` is supported. Soft-float x86 targets (`x86_64-unknown-none`,
+//! `*-uefi`) run scalar only, as rustc refuses vector features there.
 //!
 //! ## Usage
 //!
@@ -38,7 +39,7 @@
 //! | Feature | Default | Description |
 //! |---------|---------|-------------|
 //! | **`std`** | Yes | `String`/`Vec` APIs. The slice APIs and every SIMD kernel work without it. |
-//! | **`unstable`** | No | Exposes the raw kernels (`encode_avx2`, `decode_avx512_vbmi`, …), compiled on x86; each returns `None` where the CPU lacks it. |
+//! | **`unstable`** | No | Exposes the raw kernels (`encode_avx2`, `decode_avx512_vbmi`, …), compiled on x86 except soft-float targets; each returns `None` where the CPU lacks it. |
 //!
 //! ## Selecting a Backend
 //!
@@ -63,9 +64,8 @@
 //! Kani proofs, tests and fuzzing cover, and what they don't.
 
 #![cfg_attr(not(any(feature = "std", test)), no_std)]
-#![forbid(unsafe_code)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
-#![forbid(elided_lifetimes_in_paths)]
+#![forbid(elided_lifetimes_in_paths, unsafe_code)]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 #[cfg(all(doctest, feature = "std"))]
@@ -76,7 +76,19 @@ mod engine;
 mod error;
 mod scalar;
 
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+// cpu-dispatch's own gate on its `x86` module: x86 targets that may use
+// vector registers, which excludes soft-float ones (`x86_64-unknown-none`,
+// `*-uefi`).
+#[cfg(any(
+    target_feature = "sse2",
+    all(target_arch = "x86", not(any(target_os = "none", target_os = "uefi")))
+))]
+mod simd;
+#[cfg(not(any(
+    target_feature = "sse2",
+    all(target_arch = "x86", not(any(target_os = "none", target_os = "uefi")))
+)))]
+#[path = "simd/none.rs"]
 mod simd;
 
 pub use engine::{Engine, LOWER_CASE, UPPER_CASE};
