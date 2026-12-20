@@ -12,48 +12,18 @@
 //!
 //! Rejected on measurement: mixing table and arithmetic per iteration (decode
 //! -10%) and unrolling decode to eight groups (-29%).
+//!
+//! The arithmetic decoder knows only RFC 4648 hex; custom alphabets decode
+//! through their table, two loads per byte.
 
+use crate::alphabet::RFC4648_DECODE;
 use crate::{Config, Error};
-
-const LOWER_ALPHABET: [u8; 16] = *b"0123456789abcdef";
-const UPPER_ALPHABET: [u8; 16] = *b"0123456789ABCDEF";
-
-/// Maps one byte straight to the two characters it encodes, packed
-/// little-endian so the first character lands in the low byte.
-const fn pair_table(alphabet: [u8; 16]) -> [u16; 256] {
-    let mut table = [0u16; 256];
-    let mut i = 0;
-    while i < 256 {
-        table[i] = (alphabet[i >> 4] as u16) | ((alphabet[i & 0x0F] as u16) << 8);
-        i += 1;
-    }
-    table
-}
-
-static LOWER_PAIRS: [u16; 256] = pair_table(LOWER_ALPHABET);
-static UPPER_PAIRS: [u16; 256] = pair_table(UPPER_ALPHABET);
 
 /// One set bit per byte lane.
 const ONES: u64 = 0x0101_0101_0101_0101;
 
 /// `b'a' - b'0' - 10`: the distance from `'0' + n` to the letter for `n >= 10`.
 const LOWER_BIAS: u64 = 39;
-
-const HEX_DECODE_TABLE: [u8; 256] = {
-    let mut table = [0xFFu8; 256];
-
-    let mut i = 0u8;
-    while i < 10 {
-        table[(b'0' + i) as usize] = i;
-        i += 1;
-    }
-    while i < 16 {
-        table[(b'a' + i - 10) as usize] = i;
-        table[(b'A' + i - 10) as usize] = i;
-        i += 1;
-    }
-    table
-};
 
 /// Maps eight nibbles (one per byte, each `<= 0x0F`) to ASCII hex,
 /// branchlessly. `letter_bias` is [`LOWER_BIAS`] for lowercase.
@@ -80,11 +50,7 @@ pub(crate) fn encode_slice(config: Config, input: &[u8], dst: &mut [u8]) {
         return;
     }
 
-    let pairs: &[u16; 256] = if config.uppercase {
-        &UPPER_PAIRS
-    } else {
-        &LOWER_PAIRS
-    };
+    let pairs = config.alphabet.pairs();
 
     let len_aligned = len & !7;
     let (body_in, tail_in) = input.split_at(len_aligned);
@@ -152,7 +118,17 @@ const fn decode_u64(chars: u64) -> (u32, u64) {
 ///
 /// If `dst` is too small.
 #[inline]
-pub(crate) fn decode_slice(input: &[u8], dst: &mut [u8]) -> Result<(), Error> {
+pub(crate) fn decode_slice(config: Config, input: &[u8], dst: &mut [u8]) -> Result<(), Error> {
+    if config.alphabet.is_rfc4648() {
+        decode_rfc4648(input, dst)
+    } else {
+        decode_table(config.alphabet.decode_table(), input, dst)
+    }
+}
+
+/// As [`decode_slice`], for RFC 4648 hex in either case.
+#[inline]
+pub(crate) fn decode_rfc4648(input: &[u8], dst: &mut [u8]) -> Result<(), Error> {
     let len = input.len();
     if len == 0 {
         return Ok(());
@@ -208,13 +184,37 @@ pub(crate) fn decode_slice(input: &[u8], dst: &mut [u8]) -> Result<(), Error> {
     }
 
     for (src, out) in tail_in.as_chunks::<2>().0.iter().zip(tail_out.iter_mut()) {
-        let high = HEX_DECODE_TABLE[usize::from(src[0])];
-        let low = HEX_DECODE_TABLE[usize::from(src[1])];
+        let high = RFC4648_DECODE[usize::from(src[0])];
+        let low = RFC4648_DECODE[usize::from(src[1])];
         if (high | low) & 0xF0 != 0 {
             return Err(Error::InvalidCharacter);
         }
         *out = (high << 4) | low;
     }
 
+    Ok(())
+}
+
+/// As [`decode_slice`], through `table`: character -> nibble, `0xFF` if
+/// invalid. Errors are gathered and checked once, at the end.
+fn decode_table(table: &[u8; 256], input: &[u8], dst: &mut [u8]) -> Result<(), Error> {
+    if !input.len().is_multiple_of(2) {
+        return Err(Error::InvalidLength);
+    }
+    let mut bad = 0;
+    for (pair, out) in input
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .zip(&mut dst[..input.len() / 2])
+    {
+        let high = table[usize::from(pair[0])];
+        let low = table[usize::from(pair[1])];
+        bad |= high | low;
+        *out = (high << 4) | low;
+    }
+    if bad & 0xF0 != 0 {
+        return Err(Error::InvalidCharacter);
+    }
     Ok(())
 }

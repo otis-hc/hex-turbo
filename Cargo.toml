@@ -1,6 +1,6 @@
 [package]
 name = "hex-turbo"
-version = "0.4.2"
+version = "0.4.3"
 edition = "2024"
 rust-version = "1.93"
 authors = ["Hacer-Bark <hacer.bark@proton.me>"]
@@ -20,16 +20,20 @@ rustdoc-args = ["--cfg", "docsrs"]
 default = ["std"]
 std = []
 unstable = []
+wasm-simd = []
 
-[dependencies]
+[target.'cfg(any(target_feature = "sse2", all(target_arch = "aarch64", target_feature = "neon")))'.dependencies]
 cpu-dispatch = { version = "0.2", default-features = false }
 
 [dev-dependencies]
 rand = "0.10"
-criterion = { version = "0.8", features = ["html_reports"] }
 hex = "0.4"
 faster-hex = "0.10"
 hex-simd = "0.8"
+
+# Rayon, a default feature, rejects wasm; the unit and integration tests run there.
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+criterion = { version = "0.8", features = ["html_reports"] }
 
 [lints.rust]
 warnings = "deny"

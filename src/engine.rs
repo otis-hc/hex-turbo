@@ -1,17 +1,17 @@
 //! [`Engine`], the built-in engines, and the per-call kernel dispatch.
 
-use crate::{Error, scalar, simd};
+use crate::{Alphabet, Error, alphabet, scalar, simd};
 
-/// What the kernels need to know: the case they encode to.
+/// What the kernels need to know: the alphabet tables.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Config {
-    pub uppercase: bool,
+    pub alphabet: &'static Alphabet,
 }
 
-/// A stateless hex encoder/decoder.
+/// A stateless hex encoder/decoder over an [`Alphabet`].
 ///
 /// `Engine` is `Copy` and holds no state, so it can be shared freely across
-/// threads. Decoding accepts either case on both engines.
+/// threads. Both built-in engines decode either case.
 ///
 /// # Examples
 ///
@@ -33,16 +33,58 @@ pub struct Engine {
 }
 
 /// RFC 4648 §8 alphabet, encoding to `[0-9a-f]`.
-pub const LOWER_CASE: Engine = Engine {
-    config: Config { uppercase: false },
-};
+pub const LOWER_CASE: Engine = Engine::custom(&alphabet::LOWER_TABLE);
 
 /// RFC 4648 §8 alphabet, encoding to `[0-9A-F]`.
-pub const UPPER_CASE: Engine = Engine {
-    config: Config { uppercase: true },
-};
+pub const UPPER_CASE: Engine = Engine::custom(&alphabet::UPPER_TABLE);
 
 impl Engine {
+    /// Builds an engine over a custom [`Alphabet`].
+    ///
+    /// The alphabet must be `'static`; since [`Alphabet::new`] is a `const fn`,
+    /// the usual home is a `static` (a runtime alphabet can use `Box::leak`).
+    ///
+    /// # Performance
+    ///
+    /// Every kernel encodes and decodes a custom alphabet. Encoding runs at full
+    /// speed everywhere, and so does decoding on AVX-512 VBMI and NEON, which
+    /// are table lookups; NEON adds one lookup if the characters span 64 code
+    /// points or more. AVX2, SSSE3 and SIMD128 decode one lookup per high
+    /// nibble the alphabet uses, one to six in visible ASCII: with two, as in
+    /// most alphabets of letter or digit ranges, about as fast as the built-in
+    /// alphabet; with six, ~40% of that, still ~3x scalar.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use hex_turbo::{Alphabet, Engine};
+    ///
+    /// static MODHEX: Alphabet = match Alphabet::new(b"cbdefghijklnrtuv") {
+    ///     Some(a) => a,
+    ///     None => unreachable!(),
+    /// };
+    /// static ENGINE: Engine = Engine::custom(&MODHEX);
+    ///
+    /// # #[cfg(feature = "std")] {
+    /// let encoded = ENGINE.encode(b"Hello world");
+    /// assert_eq!(ENGINE.decode(&encoded).unwrap(), b"Hello world");
+    /// # }
+    /// ```
+    #[inline]
+    #[must_use]
+    pub const fn custom(alphabet: &'static Alphabet) -> Self {
+        Self {
+            config: Config { alphabet },
+        }
+    }
+
+    /// The alphabet this engine encodes and decodes with.
+    #[inline]
+    #[must_use]
+    pub const fn alphabet(&self) -> &'static Alphabet {
+        self.config.alphabet
+    }
+
     /// Exact output length for encoding `input_len` bytes.
     ///
     /// Saturates at `usize::MAX` instead of wrapping, which only a fabricated
@@ -115,7 +157,7 @@ impl Engine {
 
         let req_len = self.decoded_len(input.len());
         let dst = output.get_mut(..req_len).ok_or(Error::BufferTooSmall)?;
-        Self::decode_dispatch(input, dst)?;
+        self.decode_dispatch(input, dst)?;
         Ok(req_len)
     }
 
@@ -158,7 +200,7 @@ impl Engine {
             return Err(Error::InvalidLength);
         }
         let mut out = vec![0u8; self.decoded_len(input.len())];
-        Self::decode_dispatch(input, &mut out)?;
+        self.decode_dispatch(input, &mut out)?;
         Ok(out)
     }
 
@@ -186,7 +228,8 @@ impl Engine {
         }
         let start = output.len();
         output.resize(start.saturating_add(self.decoded_len(input.len())), 0);
-        Self::decode_dispatch(input, &mut output[start..]).inspect_err(|_| output.truncate(start))
+        self.decode_dispatch(input, &mut output[start..])
+            .inspect_err(|_| output.truncate(start))
     }
 
     #[inline]
@@ -198,8 +241,9 @@ impl Engine {
 
     /// `input` has an even length.
     #[inline]
-    fn decode_dispatch(input: &[u8], dst: &mut [u8]) -> Result<(), Error> {
-        simd::decode(input, dst).unwrap_or_else(|| scalar::decode_slice(input, dst))
+    fn decode_dispatch(self, input: &[u8], dst: &mut [u8]) -> Result<(), Error> {
+        simd::decode(self.config, input, dst)
+            .unwrap_or_else(|| scalar::decode_slice(self.config, input, dst))
     }
 
     /// Encodes with the scalar kernel directly.
@@ -224,7 +268,7 @@ impl Engine {
     /// valid hex.
     #[cfg(feature = "unstable")]
     pub fn decode_scalar(&self, input: &[u8], dst: &mut [u8]) -> Result<usize, Error> {
-        decode_raw(input, dst, scalar::decode_slice)
+        decode_raw(input, dst, |i, d| scalar::decode_slice(self.config, i, d))
     }
 }
 

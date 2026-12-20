@@ -25,24 +25,33 @@ fn avx2_length_sweep() {
     for len in lengths {
         for config in CONFIGS {
             check_encode(config, |c, i, d| encode_slice_avx2(avx2, c, i, d), len);
+            check_decode(config, |i, d| decode_slice_avx2(avx2, config, i, d), len);
         }
-        check_decode(|i, d| decode_slice_avx2(avx2, i, d), len);
     }
 }
 
-/// Every non-hex byte at the edges of each decode tier. 300 bytes encode to
-/// 600 characters: four blocks, two 32-character steps, then a scalar tail of
-/// 24. The second sweep hits the prefetching tier.
+/// Every byte outside the alphabet at the edges of each decode tier. 300 bytes encode to
+/// 600 characters: four blocks, two 32-character steps, then one at 568
+/// overlapping the last, the only one reading 576..600. The second sweep hits
+/// the prefetching tier.
 #[test]
 fn avx2_decode_rejects_invalid_in_every_tier() {
     let avx2 = require_avx2!();
-    let decode = |i: &[u8], d: &mut [u8]| decode_slice_avx2(avx2, i, d);
-    check_rejects_invalid(decode, 300, &[0, 127, 128, 511, 512, 575, 576, 599]);
-    check_rejects_invalid(
-        decode,
-        PREFETCH_MIN,
-        &[0, PREFETCH_MIN, 2 * PREFETCH_MIN - 1],
-    );
+    for config in CONFIGS {
+        let decode = |i: &[u8], d: &mut [u8]| decode_slice_avx2(avx2, config, i, d);
+        check_rejects_invalid(
+            config,
+            decode,
+            300,
+            &[0, 127, 128, 511, 512, 567, 568, 575, 576, 599],
+        );
+        check_rejects_invalid(
+            config,
+            decode,
+            PREFETCH_MIN,
+            &[0, PREFETCH_MIN, 2 * PREFETCH_MIN - 1],
+        );
+    }
 }
 
 /// The streaming encode tier across destination misalignments; odd ones take

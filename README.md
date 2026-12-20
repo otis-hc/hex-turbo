@@ -7,14 +7,15 @@
 
 **A hex codec that peaks past 150 GiB/s, without a line of `unsafe` of its own.**
 
-* **Fast.** AVX-512 VBMI and AVX2 kernels, picked at runtime. 152 GiB/s decode on AMD
-  Zen 5, up to ~4x faster than the next crate.
+* **Fast.** AVX-512 VBMI, AVX2, SSSE3 and NEON kernels, picked at runtime, and SIMD128
+  on WebAssembly. 152 GiB/s decode on AMD Zen 5, up to ~4x faster than the next crate.
 * **Proven.** `#![forbid(unsafe_code)]`. CPU-feature tokens and vector moves come from
   [`cpu-dispatch`](https://crates.io/crates/cpu-dispatch), where Kani proves every memory
   access exact. It's the only runtime dependency.
 * **Standard.** RFC 4648 §8 hex, byte for byte what the `hex` crate produces. Decodes
   either case.
 * **`no_std`.** The slice APIs need no allocator.
+* **Custom alphabets**, built at compile time.
 
 ## Quick start
 
@@ -52,6 +53,32 @@ assert_eq!(&dec_buf[..dec_len], input);
 [dependencies]
 hex-turbo = { version = "0.4", default-features = false }
 ```
+
+### Custom alphabets
+
+Any 16 distinct visible ASCII characters. `Alphabet::new` is a `const fn`, so the tables
+(under 1 KiB) are built at compile time:
+
+```rust
+use hex_turbo::{Alphabet, Engine};
+
+// Yubico's ModHex
+static MODHEX: Alphabet = match Alphabet::new(b"cbdefghijklnrtuv") {
+    Some(a) => a,
+    None => unreachable!(),
+};
+static ENGINE: Engine = Engine::custom(&MODHEX);
+
+let encoded = ENGINE.encode(b"hi");
+assert_eq!(encoded, "hjhk");
+assert_eq!(ENGINE.decode(&encoded).unwrap(), b"hi");
+```
+
+A custom alphabet decodes exactly its 16 characters, case included. Every SIMD kernel
+encodes and decodes it. AVX-512 VBMI and NEON look characters up in one table; AVX2, SSSE3
+and SIMD128 use one lookup per high nibble (`0x2_`..`0x7_`) the alphabet touches. At
+64 KiB on Coffee Lake (AVX2), ModHex's two decode at 14.0 GB/s like the built-in alphabet,
+and all six at 5.5 GB/s, ~3.7x scalar.
 
 ## Benchmarks
 
@@ -127,8 +154,20 @@ every tier, in lower, upper and mixed case, and fuzzed with `cargo-fuzz`.
 AVX2. That means Ice Lake or newer, or Zen 4 or newer. Older AVX-512 CPUs take the AVX2
 path.
 
-**NEON, SSE, WASM?** Not supported: every backend is one more kernel to verify. Those
-targets run the scalar kernel.
+**Is NEON production-ready?** Best-effort. Its memory accesses are checked like the x86
+ones, and it is tested on Graviton4, but it isn't fuzzed. There it encodes 4.0x and
+decodes 3.5x faster than scalar at 64 KiB.
+
+**CPUs without AVX2?** They get the SSSE3 kernel (Intel since Core 2, AMD since Bobcat and
+Bulldozer). On Coffee Lake at 64 KiB it encodes at 79% of AVX2's speed and decodes at
+51%, 4.3x and 3.1x scalar's. Older CPUs run scalar.
+
+**WebAssembly?** Wasm can't detect features at runtime, so SIMD is opt-in. Enable
+`features = ["wasm-simd"]`; the module then needs an engine with SIMD, which every
+current browser, Node and Wasmtime have. In V8 on Coffee Lake at 64 KiB it encodes 4.4x
+and decodes 3.0x faster than scalar. `-C target-feature=+relaxed-simd` decodes ~37%
+faster still, but Safari won't load it. Without either, wasm runs scalar. Tested under
+Node, not fuzzed.
 
 **Can I pick the kernel at build time?** Yes: `-C target-cpu=native` or
 `-C target-feature=+avx512f,+avx512bw,+avx512vbmi` selects that tier without detection.

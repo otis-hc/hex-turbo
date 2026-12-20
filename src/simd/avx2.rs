@@ -1,19 +1,22 @@
 //! AVX2 kernels.
 //!
 //! Encode widens each byte to the 16-bit lane its two characters fill, so one
-//! `vpshufb` emits both in output order. Decode classifies a character and
-//! derives its nibble from two nibble lookups, and folds validity across the
-//! whole input with `vpminub`, tested once after the loops.
+//! `vpshufb` emits both in output order. Decode classifies an RFC 4648
+//! character and derives its nibble from two nibble lookups, or a custom
+//! alphabet's through one lookup per high nibble it uses, and folds validity
+//! across the whole input with `vpminub`, tested once after the loops.
 
 use super::arch::{
-    __m256i, _mm_packus_epi16, _mm256_add_epi8, _mm256_and_si256, _mm256_castsi256_si128,
-    _mm256_cmpeq_epi8, _mm256_cvtepu8_epi16, _mm256_extracti128_si256, _mm256_maddubs_epi16,
-    _mm256_min_epu8, _mm256_movemask_epi8, _mm256_or_si256, _mm256_packus_epi16,
-    _mm256_permute2x128_si256, _mm256_permute4x64_epi64, _mm256_set1_epi8, _mm256_set1_epi16,
-    _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_slli_epi16, _mm256_srli_epi16,
-    _mm256_unpackhi_epi8, _mm256_unpacklo_epi8,
+    __m256i, _mm_packus_epi16, _mm256_add_epi8, _mm256_adds_epu8, _mm256_and_si256,
+    _mm256_broadcastsi128_si256, _mm256_castsi256_si128, _mm256_cmpeq_epi8, _mm256_cvtepu8_epi16,
+    _mm256_extracti128_si256, _mm256_maddubs_epi16, _mm256_min_epu8, _mm256_movemask_epi8,
+    _mm256_or_si256, _mm256_packus_epi16, _mm256_permute2x128_si256, _mm256_permute4x64_epi64,
+    _mm256_set1_epi8, _mm256_set1_epi16, _mm256_setzero_si256, _mm256_shuffle_epi8,
+    _mm256_slli_epi16, _mm256_srli_epi16, _mm256_unpackhi_epi8, _mm256_unpacklo_epi8,
+    _mm256_xor_si256,
 };
 use super::{window, window_mut};
+use crate::alphabet::Row;
 use crate::{Config, Error, scalar};
 use cpu_dispatch::x86::{prefetch_t0, stream256_with};
 use cpu_dispatch::{kernel, load, store};
@@ -21,22 +24,19 @@ use cpu_dispatch::{kernel, load, store};
 #[cfg(test)]
 mod tests;
 
-const TABLE_LOWER: [u8; 32] = *b"0123456789abcdef0123456789abcdef";
-const TABLE_UPPER: [u8; 32] = *b"0123456789ABCDEF0123456789ABCDEF";
-
 /// 128 for the digit row, 73 for both letter rows. A character is valid iff
 /// its `LUT_HI` and `LUT_LO` entries share a bit, and 73 doubles as the
 /// letters' +9 nibble bias below bit 4.
-const LUT_HI: [u8; 32] = [
+pub(super) const LUT_HI: [u8; 32] = [
     0, 0, 0, 128, 73, 0, 73, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 73, 0, 73, 0, 0, 0, 0, 0, 0,
     0, 0, 0,
 ];
-const LUT_LO: [u8; 32] = [
+pub(super) const LUT_LO: [u8; 32] = [
     128, 192, 192, 192, 192, 192, 192, 128, 128, 128, 0, 0, 0, 0, 0, 0, 128, 192, 192, 192, 192,
     192, 192, 128, 128, 128, 0, 0, 0, 0, 0, 0,
 ];
 /// `vpmaddubsw` weights: each character pair folds to `hi * 16 + lo`.
-const WEIGHTS: [u8; 32] = [
+pub(super) const WEIGHTS: [u8; 32] = [
     16, 1, 16, 1, 16, 1, 16, 1, 16, 1, 16, 1, 16, 1, 16, 1, 16, 1, 16, 1, 16, 1, 16, 1, 16, 1, 16,
     1, 16, 1, 16, 1,
 ];
@@ -69,8 +69,8 @@ fn encode_tail(config: Config, src: &[u8], dst: &mut [u8]) {
 
 #[cold]
 #[inline(never)]
-fn decode_tail(src: &[u8], dst: &mut [u8]) -> Result<(), Error> {
-    scalar::decode_slice(src, dst)
+fn decode_tail(config: Config, src: &[u8], dst: &mut [u8]) -> Result<(), Error> {
+    scalar::decode_slice(config, src, dst)
 }
 
 /// How many of `blocks` blocks prefetch one [`PREFETCH_AHEAD`] further on.
@@ -85,11 +85,7 @@ const fn prefetched(input_len: usize, blocks: usize) -> usize {
 #[inline]
 #[target_feature(enable = "avx2")]
 fn encode_table(config: Config) -> __m256i {
-    load(if config.uppercase {
-        &TABLE_UPPER
-    } else {
-        &TABLE_LOWER
-    })
+    _mm256_broadcastsi128_si256(load(config.alphabet.as_bytes()))
 }
 
 /// 16 bytes -> 32 characters with one `vpshufb`: the two shifts put each
@@ -147,25 +143,27 @@ fn encode_block(table: __m256i, src: &[u8; BLOCK], dst: &mut [u8; 2 * BLOCK]) {
 #[target_feature(enable = "avx2")]
 fn encode<const BLOCKS: bool, const STREAM: bool>(config: Config, input: &[u8], dst: &mut [u8]) {
     let table = encode_table(config);
-    let mut input = input;
-    let mut dst = &mut dst[..2 * input.len()];
+    let len = input.len();
+    let dst = &mut dst[..2 * len];
+    if len < 16 {
+        return encode_tail(config, input, dst);
+    }
+    // Input bytes encoded so far.
+    let mut done = 0;
 
     if BLOCKS {
         if STREAM {
             // Every step moves `dst` by a multiple of 32, so it is aligned
             // once, up front.
-            let head = ((32 - (dst.as_ptr().addr() & 31)) & 31) / 2;
-            let (head_src, rest) = input.split_at(head);
-            let (head_dst, rest_dst) = core::mem::take(&mut dst).split_at_mut(2 * head);
-            encode_tail(config, head_src, head_dst);
-            (input, dst) = (rest, rest_dst);
+            done = ((32 - (dst.as_ptr().addr() & 31)) & 31) / 2;
+            encode_tail(config, &input[..done], &mut dst[..2 * done]);
         }
 
-        let (blocks, rest) = input.as_chunks::<BLOCK>();
-        let (block_dst, rest_dst) = core::mem::take(&mut dst).as_chunks_mut::<{ 2 * BLOCK }>();
+        let (blocks, _) = input[done..].as_chunks::<BLOCK>();
+        let (block_dst, _) = dst[2 * done..].as_chunks_mut::<{ 2 * BLOCK }>();
 
         // The first blocks also prefetch the one `PREFETCH_AHEAD` further on.
-        let prefetched = prefetched(input.len(), blocks.len());
+        let prefetched = prefetched(len - done, blocks.len());
         let ahead = blocks.get(PREFETCH_AHEAD..).unwrap_or_default();
         if STREAM {
             let out = block_dst.as_flattened_mut().as_chunks_mut::<32>().0;
@@ -196,24 +194,22 @@ fn encode<const BLOCKS: bool, const STREAM: bool>(config: Config, input: &[u8], 
                 encode_block(table, src, out);
             }
         }
-        (input, dst) = (rest, rest_dst);
+        done += blocks.len() * BLOCK;
     }
 
-    let (steps, mut rest) = input.as_chunks::<32>();
-    let (step_dst, mut rest_dst) = dst.as_chunks_mut::<64>();
+    let (steps, _) = input[done..].as_chunks::<32>();
+    let (step_dst, _) = dst[2 * done..].as_chunks_mut::<64>();
     for (src, out) in steps.iter().zip(step_dst) {
         encode32(table, src, out);
     }
+    done += steps.len() * 32;
 
-    // Without this, a 16..31-byte remainder costs ~8x per byte in scalar.
-    if let Some((src, tail)) = rest.split_first_chunk::<16>() {
-        let (out, tail_dst) = core::mem::take(&mut rest_dst).split_at_mut(32);
-        store(window_mut(out, 0), encode16(table, src));
-        (rest, rest_dst) = (tail, tail_dst);
-    }
-
-    if !rest.is_empty() {
-        encode_tail(config, rest, rest_dst);
+    // Up to 31 bytes left: whole 16-byte vectors, then one ending at `len`
+    // that rewrites part of the one before. Scalar costs ~8x per byte here.
+    while done < len {
+        let at = done.min(len - 16);
+        store(window_mut(dst, 2 * at), encode16(table, window(input, at)));
+        done = at + 16;
     }
 }
 
@@ -272,8 +268,8 @@ fn all_valid(valid: __m256i) -> bool {
     _mm256_movemask_epi8(_mm256_cmpeq_epi8(valid, _mm256_setzero_si256())) == 0
 }
 
-/// 32 characters -> 16 bytes in `u16` lanes, plus each character's validity
-/// (zero where invalid).
+/// 32 RFC 4648 characters -> 16 bytes in `u16` lanes, plus each character's
+/// validity (zero where invalid).
 ///
 /// Masking the sum rather than the lookup bounds each nibble by 15, so LLVM
 /// drops the `vpminsw` clamp it otherwise emits before every `vpackuswb`
@@ -295,13 +291,39 @@ fn decode32(k: &DecodeConstants, src: &[u8; 32]) -> (__m256i, __m256i) {
     )
 }
 
+/// As [`decode32`], for a custom alphabet: each `(key, table)` is one of its
+/// [`Row`]s, broadcast. XOR-ing the key out leaves a row's characters below
+/// 16, and the saturating add sets bit 7, which makes `vpshufb` return 0, for
+/// every other byte, `>= 0x80` included.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn decode32_rows<const N: usize>(
+    rows: &[(__m256i, __m256i); N],
+    weights: __m256i,
+    src: &[u8; 32],
+) -> (__m256i, __m256i) {
+    let v = load(src);
+    let mut found = _mm256_setzero_si256();
+    for &(key, table) in rows {
+        let idx = _mm256_adds_epu8(_mm256_xor_si256(v, key), _mm256_set1_epi8(0x70));
+        found = _mm256_or_si256(found, _mm256_shuffle_epi8(table, idx));
+    }
+    let nibbles = _mm256_and_si256(found, _mm256_set1_epi8(0x0F));
+    (_mm256_maddubs_epi16(nibbles, weights), found)
+}
+
 /// 64 characters -> 32 bytes. `vpackuswb` packs within 128-bit lanes, so one
 /// `vpermq` restores the order.
 #[inline]
 #[target_feature(enable = "avx2")]
-fn decode64(k: &DecodeConstants, src: &[u8; 64], dst: &mut [u8; 32], valid: &mut __m256i) {
-    let (r0, a0) = decode32(k, window(src, 0));
-    let (r1, a1) = decode32(k, window(src, 32));
+fn decode64<C: Fn(&[u8; 32]) -> (__m256i, __m256i)>(
+    classify: &C,
+    src: &[u8; 64],
+    dst: &mut [u8; 32],
+    valid: &mut __m256i,
+) {
+    let (r0, a0) = classify(window(src, 0));
+    let (r1, a1) = classify(window(src, 32));
     *valid = _mm256_min_epu8(*valid, _mm256_min_epu8(a0, a1));
     store(
         dst,
@@ -312,22 +334,22 @@ fn decode64(k: &DecodeConstants, src: &[u8; 64], dst: &mut [u8; 32], valid: &mut
 /// [`BLOCK`] characters -> `BLOCK / 2` bytes.
 #[inline]
 #[target_feature(enable = "avx2")]
-fn decode_block(
-    k: &DecodeConstants,
+fn decode_block<C: Fn(&[u8; 32]) -> (__m256i, __m256i)>(
+    classify: &C,
     src: &[u8; BLOCK],
     dst: &mut [u8; BLOCK / 2],
     valid: &mut __m256i,
 ) {
-    decode64(k, window(src, 0), window_mut(dst, 0), valid);
-    decode64(k, window(src, 64), window_mut(dst, 32), valid);
+    decode64(classify, window(src, 0), window_mut(dst, 0), valid);
+    decode64(classify, window(src, 64), window_mut(dst, 32), valid);
 }
 
 /// Every whole block; the first `prefetched` also prefetch the block
 /// [`PREFETCH_AHEAD`] further on.
 #[inline]
 #[target_feature(enable = "avx2")]
-fn decode_blocks(
-    k: &DecodeConstants,
+fn decode_blocks<C: Fn(&[u8; 32]) -> (__m256i, __m256i)>(
+    classify: &C,
     src: &[[u8; BLOCK]],
     dst: &mut [[u8; BLOCK / 2]],
     prefetched: usize,
@@ -341,69 +363,146 @@ fn decode_blocks(
         for line in ahead.as_chunks::<64>().0 {
             prefetch_t0(line);
         }
-        decode_block(k, src, out, valid);
+        decode_block(classify, src, out, valid);
     }
     for (src, out) in tail_src.iter().zip(tail_dst) {
-        decode_block(k, src, out, valid);
+        decode_block(classify, src, out, valid);
     }
 }
 
-/// The decoder, with or without the block tier; see [`encode`].
+/// 32 characters -> 16 bytes, folding their validity into `valid`.
 #[inline]
 #[target_feature(enable = "avx2")]
-fn decode<const BLOCKS: bool>(input: &[u8], dst: &mut [u8]) -> Result<(), Error> {
-    let k = DecodeConstants::new();
-    let mut input = input;
-    let mut dst = &mut dst[..input.len() / 2];
+fn decode_step<C: Fn(&[u8; 32]) -> (__m256i, __m256i)>(
+    classify: &C,
+    src: &[u8; 32],
+    dst: &mut [u8; 16],
+    valid: &mut __m256i,
+) {
+    let (pairs, a) = classify(src);
+    *valid = _mm256_min_epu8(*valid, a);
+    store(
+        dst,
+        _mm_packus_epi16(
+            _mm256_castsi256_si128(pairs),
+            _mm256_extracti128_si256::<1>(pairs),
+        ),
+    );
+}
+
+/// The decoder over `classify`, [`decode32`] or [`decode32_rows`], with or
+/// without the block tier; see [`encode`].
+#[inline]
+#[target_feature(enable = "avx2")]
+fn decode<C: Fn(&[u8; 32]) -> (__m256i, __m256i), const BLOCKS: bool>(
+    config: Config,
+    classify: &C,
+    input: &[u8],
+    dst: &mut [u8],
+) -> Result<(), Error> {
+    let len = input.len();
+    let dst = &mut dst[..len / 2];
+    // Characters decoded so far.
+    let mut done = 0;
 
     // `vpminub` keeps the weakest byte seen, so one zero anywhere survives to
     // the single test after the loops.
     let mut valid = _mm256_set1_epi8(-1);
 
     if BLOCKS {
-        let (blocks, rest) = input.as_chunks::<BLOCK>();
-        let (block_dst, rest_dst) = core::mem::take(&mut dst).as_chunks_mut::<{ BLOCK / 2 }>();
-        let prefetched = prefetched(input.len(), blocks.len());
-        decode_blocks(&k, blocks, block_dst, prefetched, &mut valid);
-        (input, dst) = (rest, rest_dst);
+        let (blocks, _) = input.as_chunks::<BLOCK>();
+        let (block_dst, _) = dst.as_chunks_mut::<{ BLOCK / 2 }>();
+        let prefetched = prefetched(len, blocks.len());
+        decode_blocks(classify, blocks, block_dst, prefetched, &mut valid);
+        done = blocks.len() * BLOCK;
     }
 
-    let (steps, rest) = input.as_chunks::<32>();
-    let (step_dst, rest_dst) = dst.as_chunks_mut::<16>();
-    for (src, out) in steps.iter().zip(step_dst) {
-        let (pairs, a) = decode32(&k, src);
-        valid = _mm256_min_epu8(valid, a);
-        let packed = _mm_packus_epi16(
-            _mm256_castsi256_si128(pairs),
-            _mm256_extracti128_si256::<1>(pairs),
+    let (steps, rest) = input[done..].as_chunks::<32>();
+    for (src, out) in steps.iter().zip(dst[done / 2..].as_chunks_mut::<16>().0) {
+        decode_step(classify, src, out, &mut valid);
+    }
+
+    // The rest ends on one step overlapping the last; an odd length would
+    // misalign its pairs.
+    if !rest.is_empty() {
+        if len < 32 || !len.is_multiple_of(2) {
+            let done = len - rest.len();
+            return decode_tail(config, rest, &mut dst[done / 2..]);
+        }
+        let at = len - 32;
+        decode_step(
+            classify,
+            window(input, at),
+            window_mut(dst, at / 2),
+            &mut valid,
         );
-        store(out, packed);
     }
 
     if !all_valid(valid) {
         return Err(Error::InvalidCharacter);
-    }
-
-    if !rest.is_empty() {
-        decode_tail(rest, rest_dst)?;
     }
     Ok(())
 }
 
 #[inline(never)]
 #[target_feature(enable = "avx2")]
-fn decode_long(input: &[u8], dst: &mut [u8]) -> Result<(), Error> {
-    decode::<true>(input, dst)
+fn decode_long(config: Config, input: &[u8], dst: &mut [u8]) -> Result<(), Error> {
+    let k = DecodeConstants::new();
+    decode::<_, true>(config, &|src| decode32(&k, src), input, dst)
+}
+
+/// A custom alphabet, unrolled over its `N` rows.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn decode_rows<const N: usize>(
+    config: Config,
+    rows: &[Row],
+    input: &[u8],
+    dst: &mut [u8],
+) -> Result<(), Error> {
+    let Ok(rows) = <&[Row; N]>::try_from(rows) else {
+        unreachable!()
+    };
+    let rows = rows.map(|row| {
+        (
+            _mm256_set1_epi8(row.key.cast_signed()),
+            _mm256_broadcastsi128_si256(load(&row.table)),
+        )
+    });
+    let weights = load(&WEIGHTS);
+    let classify = |src: &[u8; 32]| decode32_rows(&rows, weights, src);
+    if input.len() >= BLOCK {
+        decode::<_, true>(config, &classify, input, dst)
+    } else {
+        decode::<_, false>(config, &classify, input, dst)
+    }
+}
+
+#[inline(never)]
+#[target_feature(enable = "avx2")]
+fn decode_custom(config: Config, input: &[u8], dst: &mut [u8]) -> Result<(), Error> {
+    let rows = config.alphabet.rows();
+    match rows.len() {
+        1 => decode_rows::<1>(config, rows, input, dst),
+        2 => decode_rows::<2>(config, rows, input, dst),
+        3 => decode_rows::<3>(config, rows, input, dst),
+        4 => decode_rows::<4>(config, rows, input, dst),
+        5 => decode_rows::<5>(config, rows, input, dst),
+        _ => decode_rows::<6>(config, rows, input, dst),
+    }
 }
 
 kernel! { "avx2" =>
     /// Decodes `input` into `dst`, which must hold `input.len() / 2` bytes.
     #[inline]
-    pub(crate) fn decode_slice_avx2(input: &[u8], dst: &mut [u8]) -> Result<(), Error> {
-        if input.len() >= BLOCK {
-            decode_long(input, dst)
+    pub(crate) fn decode_slice_avx2(config: Config, input: &[u8], dst: &mut [u8]) -> Result<(), Error> {
+        if !config.alphabet.is_rfc4648() {
+            decode_custom(config, input, dst)
+        } else if input.len() >= BLOCK {
+            decode_long(config, input, dst)
         } else {
-            decode::<false>(input, dst)
+            let k = DecodeConstants::new();
+            decode::<_, false>(config, &|src| decode32(&k, src), input, dst)
         }
     }
 }

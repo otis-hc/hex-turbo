@@ -1,12 +1,37 @@
 //! Shared helpers for the per-kernel test suites. Each suite passes in its own
 //! kernel; the inputs, oracle and checks are common.
 
-use crate::{Config, Error};
+use crate::alphabet::{LOWER_TABLE, UPPER_TABLE};
+use crate::{Alphabet, Config, Error};
 use rand::RngExt;
 
-pub(crate) const LOWER: Config = Config { uppercase: false };
-pub(crate) const UPPER: Config = Config { uppercase: true };
-pub(crate) const CONFIGS: [Config; 2] = [LOWER, UPPER];
+/// Yubico's `ModHex`. It shares no character position with RFC 4648, so a
+/// kernel that fell back to the built-in tables would fail at once.
+static MODHEX_TABLE: Alphabet = match Alphabet::new(b"cbdefghijklnrtuv") {
+    Some(a) => a,
+    None => unreachable!(),
+};
+
+/// Every high nibble of visible ASCII, out of order, wider than NEON's first
+/// table: the custom decoders' widest case.
+static WIDE_TABLE: Alphabet = match Alphabet::new(b"z!A0#~cP3%Ea5Z&C") {
+    Some(a) => a,
+    None => unreachable!(),
+};
+
+pub(crate) const LOWER: Config = Config {
+    alphabet: &LOWER_TABLE,
+};
+pub(crate) const UPPER: Config = Config {
+    alphabet: &UPPER_TABLE,
+};
+pub(crate) const MODHEX: Config = Config {
+    alphabet: &MODHEX_TABLE,
+};
+pub(crate) const WIDE: Config = Config {
+    alphabet: &WIDE_TABLE,
+};
+pub(crate) const CONFIGS: [Config; 4] = [LOWER, UPPER, MODHEX, WIDE];
 
 pub(crate) fn bytes(len: usize) -> Vec<u8> {
     let mut bytes = vec![0; len];
@@ -14,12 +39,22 @@ pub(crate) fn bytes(len: usize) -> Vec<u8> {
     bytes
 }
 
-/// The `hex` crate's encoding of `input` in `config`'s case.
+/// The `hex` crate's encoding of `input`, mapped onto `config`'s alphabet.
 pub(crate) fn oracle_encode(config: Config, input: &[u8]) -> String {
-    if config.uppercase {
-        hex::encode_upper(input)
+    let chars = config.alphabet.as_bytes();
+    hex::encode(input)
+        .chars()
+        .map(|c| char::from(chars[c.to_digit(16).unwrap() as usize]))
+        .collect()
+}
+
+/// Whether `config` accepts `byte`: RFC 4648 hex in either case, or exactly
+/// a custom alphabet's characters.
+fn accepts(config: Config, byte: u8) -> bool {
+    if config.alphabet.is_rfc4648() {
+        byte.is_ascii_hexdigit()
     } else {
-        hex::encode(input)
+        config.alphabet.as_bytes().contains(&byte)
     }
 }
 
@@ -33,45 +68,56 @@ pub(crate) fn check_encode(config: Config, encode: impl Fn(Config, &[u8], &mut [
     assert_eq!(dst, expected.as_bytes(), "encode, len {len}, {config:?}");
 }
 
-/// Decodes the encoding of `len` random bytes, in lower, upper and random
-/// mixed case, into exactly sized buffers.
-pub(crate) fn check_decode(decode: impl Fn(&[u8], &mut [u8]) -> Result<(), Error>, len: usize) {
+/// Decodes the encoding of `len` random bytes into exactly sized buffers:
+/// in lower, upper and random mixed case for RFC 4648, as is otherwise.
+pub(crate) fn check_decode(
+    config: Config,
+    decode: impl Fn(&[u8], &mut [u8]) -> Result<(), Error>,
+    len: usize,
+) {
     let mut rng = rand::rng();
     let input = bytes(len);
-    let lower = hex::encode(&input).into_bytes();
-    let upper = lower.to_ascii_uppercase();
-    let mixed = lower
-        .iter()
-        .zip(&upper)
-        .map(|(&l, &u)| if rng.random() { l } else { u })
-        .collect();
+    let encoded = oracle_encode(config, &input).into_bytes();
+    let variants = if config.alphabet.is_rfc4648() {
+        let upper = encoded.to_ascii_uppercase();
+        let lower = encoded.to_ascii_lowercase();
+        let mixed = lower
+            .iter()
+            .zip(&upper)
+            .map(|(&l, &u)| if rng.random() { l } else { u })
+            .collect();
+        vec![lower, upper, mixed]
+    } else {
+        vec![encoded]
+    };
 
-    for encoded in [lower, upper, mixed] {
+    for encoded in variants {
         let mut dst = vec![0u8; len];
         let result = decode(&encoded, &mut dst);
-        assert_eq!(result, Ok(()), "decode, len {len}");
-        assert_eq!(dst, input, "decode, len {len}");
+        assert_eq!(result, Ok(()), "decode, len {len}, {config:?}");
+        assert_eq!(dst, input, "decode, len {len}, {config:?}");
     }
 }
 
-/// Plants every non-hex byte at each of `positions` in the encoding of `len`
-/// random bytes; every one must be rejected.
+/// Plants every byte `config` doesn't accept at each of `positions` in the
+/// encoding of `len` random bytes; every one must be rejected.
 pub(crate) fn check_rejects_invalid(
+    config: Config,
     decode: impl Fn(&[u8], &mut [u8]) -> Result<(), Error>,
     len: usize,
     positions: &[usize],
 ) {
-    let mut input = hex::encode(bytes(len)).into_bytes();
+    let mut input = oracle_encode(config, &bytes(len)).into_bytes();
     let mut dst = vec![0u8; len];
 
     for &pos in positions {
         let valid = input[pos];
-        for bad in (0..=u8::MAX).filter(|b| !b.is_ascii_hexdigit()) {
+        for bad in (0..=u8::MAX).filter(|&b| !accepts(config, b)) {
             input[pos] = bad;
             assert_eq!(
                 decode(&input, &mut dst),
                 Err(Error::InvalidCharacter),
-                "byte {bad:#04x} at {pos} accepted, len {len}"
+                "byte {bad:#04x} at {pos} accepted, len {len}, {config:?}"
             );
         }
         input[pos] = valid;

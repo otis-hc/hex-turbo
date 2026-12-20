@@ -1,6 +1,6 @@
 #![no_main]
 
-use hex_turbo::{Engine, Error, LOWER_CASE, UPPER_CASE};
+use hex_turbo::{Alphabet, Engine, Error, LOWER_CASE, UPPER_CASE};
 use libfuzzer_sys::fuzz_target;
 
 type RawEncode = fn(&Engine, &[u8], &mut [u8]) -> Option<()>;
@@ -25,38 +25,89 @@ const KERNELS: &[(&str, RawEncode, RawDecode)] = &[
         Engine::encode_avx512_vbmi,
         Engine::decode_avx512_vbmi,
     ),
+    #[cfg(target_feature = "sse2")]
+    ("ssse3", Engine::encode_ssse3, Engine::decode_ssse3),
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    ("neon", Engine::encode_neon, Engine::decode_neon),
+];
+
+/// Yubico's `ModHex`, sharing no character position with RFC 4648.
+static MODHEX: Alphabet = match Alphabet::new(b"cbdefghijklnrtuv") {
+    Some(a) => a,
+    None => unreachable!(),
+};
+
+/// Every high nibble of visible ASCII: the widest custom decoders.
+static WIDE: Alphabet = match Alphabet::new(b"z!A0#~cP3%Ea5Z&C") {
+    Some(a) => a,
+    None => unreachable!(),
+};
+
+/// The engines, and whether each is custom: decodes exactly its alphabet.
+const ENGINES: [(Engine, bool); 4] = [
+    (LOWER_CASE, false),
+    (UPPER_CASE, false),
+    (Engine::custom(&MODHEX), true),
+    (Engine::custom(&WIDE), true),
 ];
 
 fuzz_target!(|data: &[u8]| {
     let Some((&selector, payload)) = data.split_first() else {
         return;
     };
-    let uppercase = selector & 1 == 1;
-    let (engine, expected) = if uppercase {
-        (UPPER_CASE, hex::encode_upper(payload))
-    } else {
-        (LOWER_CASE, hex::encode(payload))
-    };
+    let (engine, custom) = ENGINES[usize::from(selector) % ENGINES.len()];
+    let chars = engine.alphabet().as_bytes();
+    let expected: String = hex::encode(payload)
+        .chars()
+        .map(|c| char::from(chars[c.to_digit(16).unwrap() as usize]))
+        .collect();
 
     let encoded = engine.encode(payload);
     assert_eq!(encoded, expected);
     assert_eq!(engine.decode(&encoded).unwrap(), payload);
 
-    // Either engine decodes either case.
-    let flipped = if uppercase {
-        encoded.to_ascii_lowercase()
-    } else {
-        encoded.to_ascii_uppercase()
-    };
-    assert_eq!(engine.decode(&flipped).unwrap(), payload);
+    // The built-in engines decode either case.
+    if !custom {
+        assert_eq!(
+            engine.decode(encoded.to_ascii_lowercase()).unwrap(),
+            payload
+        );
+        assert_eq!(
+            engine.decode(encoded.to_ascii_uppercase()).unwrap(),
+            payload
+        );
+    }
 
-    check_slice_apis(&engine, payload, encoded.as_bytes());
+    check_slice_apis(&engine, custom, payload, encoded.as_bytes());
     for &(name, encode, decode) in KERNELS {
-        check_kernel(&engine, name, encode, decode, payload, encoded.as_bytes());
+        check_kernel(
+            &engine,
+            custom,
+            name,
+            encode,
+            decode,
+            payload,
+            encoded.as_bytes(),
+        );
     }
 });
 
-fn check_slice_apis(engine: &Engine, payload: &[u8], encoded: &[u8]) {
+/// `input` mapped from `engine`'s alphabet onto lowercase hex, for `hex` to
+/// judge. Other bytes stay for the built-in engines, which also take the
+/// other case, and become invalid for custom ones.
+fn as_rfc4648(engine: &Engine, custom: bool, input: &[u8]) -> Vec<u8> {
+    let chars = engine.alphabet().as_bytes();
+    input
+        .iter()
+        .map(|b| match chars.iter().position(|c| c == b) {
+            Some(i) => b"0123456789abcdef"[i],
+            None if custom => b'x',
+            None => *b,
+        })
+        .collect()
+}
+
+fn check_slice_apis(engine: &Engine, custom: bool, payload: &[u8], encoded: &[u8]) {
     let mut out = vec![0u8; encoded.len()];
     assert_eq!(engine.encode_slice(payload, &mut out), Ok(encoded.len()));
     assert_eq!(out, encoded);
@@ -75,9 +126,10 @@ fn check_slice_apis(engine: &Engine, payload: &[u8], encoded: &[u8]) {
     // Arbitrary bytes may decode or not, but must agree with `hex` and never panic.
     let mut out = vec![0u8; engine.decoded_len(payload.len())];
     let ours = engine.decode_slice(payload, &mut out);
-    assert_eq!(ours.is_ok(), hex::decode(payload).is_ok(), "{ours:?}");
+    let theirs = hex::decode(as_rfc4648(engine, custom, payload));
+    assert_eq!(ours.is_ok(), theirs.is_ok(), "{ours:?}");
     if let Ok(n) = ours {
-        assert_eq!(out[..n], hex::decode(payload).unwrap());
+        assert_eq!(out[..n], theirs.unwrap());
     }
 }
 
@@ -86,6 +138,7 @@ fn check_slice_apis(engine: &Engine, payload: &[u8], encoded: &[u8]) {
 /// must still return.
 fn check_kernel(
     engine: &Engine,
+    custom: bool,
     name: &str,
     encode: RawEncode,
     decode: RawDecode,
@@ -109,7 +162,7 @@ fn check_kernel(
     let ours = decode(engine, payload, &mut out).unwrap_or_else(|| panic!("{name}: unavailable"));
     assert_eq!(
         ours.is_ok(),
-        hex::decode(payload).is_ok(),
+        hex::decode(as_rfc4648(engine, custom, payload)).is_ok(),
         "{name}: {ours:?}"
     );
 }

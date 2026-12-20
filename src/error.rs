@@ -5,7 +5,8 @@ pub enum Error {
     /// The input has an odd length; hex is two characters per byte.
     InvalidLength,
 
-    /// The input contains a byte outside `[0-9a-fA-F]`.
+    /// The input contains a byte outside the engine's alphabet: `[0-9a-fA-F]`
+    /// for the built-in engines.
     InvalidCharacter,
 
     /// The output buffer passed to a slice API is too small.

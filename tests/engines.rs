@@ -167,8 +167,14 @@ fn appending_apis() {
 #[test]
 #[cfg(feature = "unstable")]
 fn raw_kernels() {
+    use hex_turbo::Alphabet;
+
     type RawEncode = fn(&Engine, &[u8], &mut [u8]) -> Option<()>;
     type RawDecode = fn(&Engine, &[u8], &mut [u8]) -> Option<Result<usize, Error>>;
+    static MODHEX: Alphabet = match Alphabet::new(b"cbdefghijklnrtuv") {
+        Some(a) => a,
+        None => unreachable!(),
+    };
     let kernels: &[(&str, RawEncode, RawDecode)] = &[
         (
             "scalar",
@@ -186,24 +192,45 @@ fn raw_kernels() {
             Engine::encode_avx512_vbmi,
             Engine::decode_avx512_vbmi,
         ),
+        #[cfg(target_feature = "sse2")]
+        ("ssse3", Engine::encode_ssse3, Engine::decode_ssse3),
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        ("neon", Engine::encode_neon, Engine::decode_neon),
+        #[cfg(all(
+            target_arch = "wasm32",
+            any(target_feature = "simd128", feature = "wasm-simd")
+        ))]
+        ("simd128", Engine::encode_simd128, Engine::decode_simd128),
     ];
 
+    let engines = [LOWER_CASE, Engine::custom(&MODHEX)];
+
     for &(name, encode, decode) in kernels {
-        for len in lengths() {
-            let input = random_bytes(len);
-            let expected = hex::encode(&input);
+        'engines: for engine in &engines {
+            let chars = engine.alphabet().as_bytes();
+            for len in lengths() {
+                let input = random_bytes(len);
+                let expected: Vec<u8> = hex::encode(&input)
+                    .chars()
+                    .map(|c| chars[c.to_digit(16).unwrap() as usize])
+                    .collect();
 
-            let mut out = vec![0u8; 2 * len];
-            if encode(&LOWER_CASE, &input, &mut out).is_none() {
-                eprintln!("skipping {name}: not on this machine");
-                break;
+                let mut out = vec![0u8; 2 * len];
+                if encode(engine, &input, &mut out).is_none() {
+                    eprintln!("skipping {name}: not on this machine");
+                    break 'engines;
+                }
+                assert_eq!(out, expected, "{name}: encode, len {len}, {engine:?}");
+
+                let mut out = vec![0u8; len];
+                let written = decode(engine, &expected, &mut out);
+                assert_eq!(
+                    written,
+                    Some(Ok(len)),
+                    "{name}: decode, len {len}, {engine:?}"
+                );
+                assert_eq!(out, input, "{name}: decode, len {len}, {engine:?}");
             }
-            assert_eq!(out, expected.as_bytes(), "{name}: encode, len {len}");
-
-            let mut out = vec![0u8; len];
-            let written = decode(&LOWER_CASE, expected.as_bytes(), &mut out);
-            assert_eq!(written, Some(Ok(len)), "{name}: decode, len {len}");
-            assert_eq!(out, input, "{name}: decode, len {len}");
         }
 
         let odd = decode(&LOWER_CASE, b"abc", &mut [0u8; 1]);

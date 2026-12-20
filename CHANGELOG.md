@@ -8,24 +8,80 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Pre-1.0, a minor bump (`0.x`) is where breaking changes land; patch releases stay
 compatible.
 
-## Unreleased
+## 0.4.3
+
+### Added
+
+* **Custom alphabets**: `Alphabet::new` builds one from any 16 distinct
+  visible ASCII characters at compile time, `Engine::custom` an engine over
+  it, and `Engine::alphabet` returns an engine's. A custom alphabet decodes
+  exactly its characters; the RFC 4648 characters in either case yield the
+  built-in alphabet, which decodes both. Every SIMD kernel encodes and
+  decodes a custom alphabet:
+  * AVX-512 VBMI and NEON through their decode tables, NEON with a second
+    `tbx4` lookup when the characters span 64 code points or more.
+  * AVX2, SSSE3 and SIMD128 through one lookup per high nibble the alphabet
+    uses (one to six): `pshufb`/`swizzle` over a 16-byte row table, indexed so
+    that every byte outside the row reads 0. One code path per row
+    count, chosen per call. At 64 KiB, against the built-in alphabet: AVX2 on
+    Coffee Lake 14.0 GB/s for ModHex's two rows (equal) and 5.5 GB/s for six
+    (scalar: 1.5); SSSE3 6.9 and 2.8 (built-in 6.8); SIMD128 in V8 5.5 and
+    2.4 (built-in 4.5, scalar 0.8). Below 64 characters, five or six rows
+    only break even with scalar on SSSE3 and SIMD128. NEON's wide path is
+    tested under QEMU only.
+  * Scalar through a 256-entry table, ~1.4 GB/s against 2.0 GB/s for the
+    built-in scalar decoder.
+* **NEON kernels on `aarch64`**, from 16 bytes to encode and 32 characters to
+  decode, where they overtake scalar. Encode looks both nibbles up with `tbl`
+  and stores with `st2`; decode loads with `ld2` and validates through one
+  `tbl4` lookup per character. On Graviton4 at 64 KiB, against scalar: encode
+  4.0x, decode 3.5x. Tested on Graviton4 and under QEMU, not fuzzed.
+* **SSSE3 kernels for x86 CPUs without AVX2**, the AVX2 algorithms on 128-bit
+  vectors, from the same lengths. On Coffee Lake at 64 KiB, against scalar:
+  encode 4.3x, decode 3.1x. On AVX2 CPUs they also encode 16 to 31 bytes,
+  below AVX2's threshold.
+* **SIMD128 kernels for `wasm32`**, compiled in by the new `wasm-simd`
+  feature or the `simd128` target feature; wasm has no runtime detection.
+  The SSSE3 algorithms on `v128`, from the same lengths. With the
+  `relaxed-simd` target feature they use the relaxed swizzle and dot product,
+  which skip the index fix-ups engines add on x86. In V8 on Coffee Lake at
+  64 KiB, against scalar: encode 4.4x and decode 3.0x, or 4.7x and 4.1x with
+  relaxed SIMD. Tested under Node, not fuzzed.
+* `unstable`: `Engine::encode_ssse3`, `Engine::decode_ssse3`,
+  `Engine::encode_neon`, `Engine::decode_neon`, `Engine::encode_simd128` and
+  `Engine::decode_simd128`.
 
 ### Changed
 
-* **Requires `cpu-dispatch` 0.2**, now a dependency on every target: 0.2
-  builds on all of them, soft-float included, so the target-specific
-  dependency table is gone. On bare metal (`target_os = "none"` or `"uefi"`)
+* **Requires `cpu-dispatch` 0.2** on SSE2 and AArch64 NEON targets.
+  On bare metal (`target_os = "none"` or `"uefi"`)
   with SSE2 enabled, it detects CPU features only once the program calls
   `cpu_dispatch::detect_bare_metal`.
-* **The SIMD kernels need SSE2 at compile time**, as in `base64-turbo`.
-  `i586` targets now run scalar only, reversing 0.4.2: no CPU they run on has
-  AVX2.
+* **The x86 SIMD kernels need SSE2 at compile time**, as in `base64-turbo`.
+  Default `i586` builds run scalar only. The raw AVX2 and AVX-512 VBMI
+  methods exposed in 0.4.2 remain available and return `None`.
+* **AVX2 ends on one overlapping vector** instead of a scalar tail, for
+  lengths that aren't a multiple of its step. On Coffee Lake, through the
+  public API: up to 32% fewer cycles to encode from 32 to 100 bytes, and
+  21-48% fewer to decode from 20 to 100 bytes and 11% at 1,000. Exact
+  multiples of 32 characters decode within a cycle of before, measured with
+  branches aligned on both sides; Coffee Lake's JCC erratum otherwise swings
+  these short paths by several cycles with code layout.
 
 ### Internal
 
 * The scalar-only `simd` stub is inline in `lib.rs`; `simd/none.rs` is gone.
-* The tests and the fuzz target gate the raw SIMD kernels on SSE2, as the
-  crate does, instead of on the architecture.
+* The tests and the fuzz target gate the raw SIMD kernels on SSE2 or NEON, as
+  the crate does, instead of on the architecture.
+* The SSSE3 fallback is dispatched out of line: inlined, it stopped LLVM from
+  inlining the dispatch itself, which cost every call ~7 cycles.
+* `criterion` is a dev-dependency only off wasm, so the tests build and run
+  on `wasm32-wasip1`.
+
+### Fixed
+
+* Default and `no_std` tests compile without the `unstable` feature.
+* Wasm builds skip the Criterion benchmark so `--all-targets` works on WASI.
 
 ## 0.4.2
 

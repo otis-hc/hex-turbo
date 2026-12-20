@@ -2,7 +2,9 @@
 
 use super::*;
 use crate::simd::Avx512Vbmi;
-use crate::simd::testutil::{CONFIGS, bytes, check_decode, check_encode, check_rejects_invalid};
+use crate::simd::testutil::{
+    CONFIGS, LOWER, bytes, check_decode, check_encode, check_rejects_invalid,
+};
 
 macro_rules! require_vbmi {
     () => {{
@@ -27,19 +29,26 @@ fn avx512_vbmi_length_sweep() {
                 |c, i, d| encode_slice_avx512_vbmi(vbmi, c, i, d),
                 len,
             );
+            check_decode(
+                config,
+                |i, d| decode_slice_avx512_vbmi(vbmi, config, i, d),
+                len,
+            );
         }
-        check_decode(|i, d| decode_slice_avx512_vbmi(vbmi, i, d), len);
     }
 }
 
-/// Every non-hex byte at the edges of each decode tier, `>= 0x80` included,
-/// which only the input-side evidence catches. 300 bytes encode to 600
-/// characters: two blocks, one 64-character step, then a scalar tail of 24.
+/// Every byte outside the alphabet at the edges of each decode tier,
+/// `>= 0x80` included, which only the input-side evidence catches. 300 bytes
+/// encode to 600 characters: two blocks, one 64-character step, then a
+/// scalar tail of 24.
 #[test]
 fn avx512_vbmi_decode_rejects_invalid_in_every_tier() {
     let vbmi = require_vbmi!();
-    let decode = |i: &[u8], d: &mut [u8]| decode_slice_avx512_vbmi(vbmi, i, d);
-    check_rejects_invalid(decode, 300, &[0, 255, 256, 511, 512, 575, 576, 599]);
+    for config in CONFIGS {
+        let decode = |i: &[u8], d: &mut [u8]| decode_slice_avx512_vbmi(vbmi, config, i, d);
+        check_rejects_invalid(config, decode, 300, &[0, 255, 256, 511, 512, 575, 576, 599]);
+    }
 }
 
 /// The streaming decode tier across destination misalignments, then its
@@ -47,7 +56,7 @@ fn avx512_vbmi_decode_rejects_invalid_in_every_tier() {
 #[test]
 fn avx512_vbmi_decode_streaming_tier_at_every_alignment() {
     let vbmi = require_vbmi!();
-    let decode = |i: &[u8], d: &mut [u8]| decode_slice_avx512_vbmi(vbmi, i, d);
+    let decode = |i: &[u8], d: &mut [u8]| decode_slice_avx512_vbmi(vbmi, LOWER, i, d);
     let input = bytes(NONTEMPORAL_MIN / 2 + 4099);
     let encoded = hex::encode(&input).into_bytes();
     for off in [0usize, 1, 2, 8, 15, 16, 17, 30, 31] {
@@ -57,5 +66,5 @@ fn avx512_vbmi_decode_streaming_tier_at_every_alignment() {
     }
 
     let len = NONTEMPORAL_MIN / 2;
-    check_rejects_invalid(decode, len, &[0, 1000, 2 * len - 1]);
+    check_rejects_invalid(LOWER, decode, len, &[0, 1000, 2 * len - 1]);
 }

@@ -4,12 +4,13 @@
 //! the lane its characters fill, one `vpmultishiftqb` cuts both nibbles out
 //! in output order, and `vpermb` maps them to ASCII. Decode is one `vpermi2b`
 //! over a 128-entry table, which yields a character's value and its validity
-//! in the same lookup.
+//! in the same lookup. Both read the alphabet's tables, so custom alphabets
+//! run at full speed.
 
 use super::arch::{
-    __m256i, __m512i, _mm512_cvtepi16_epi8, _mm512_cvtepu8_epi16, _mm512_maddubs_epi16,
-    _mm512_movepi8_mask, _mm512_multishift_epi64_epi8, _mm512_or_si512, _mm512_permutex2var_epi8,
-    _mm512_permutexvar_epi8,
+    __m256i, __m512i, _mm512_broadcast_i32x4, _mm512_cvtepi16_epi8, _mm512_cvtepu8_epi16,
+    _mm512_maddubs_epi16, _mm512_movepi8_mask, _mm512_multishift_epi64_epi8, _mm512_or_si512,
+    _mm512_permutex2var_epi8, _mm512_permutexvar_epi8,
 };
 use super::window;
 use crate::{Config, Error, scalar};
@@ -19,12 +20,6 @@ use cpu_dispatch::{kernel, load, store};
 #[cfg(test)]
 mod tests;
 
-// The alphabet four times over: `vpermb` reads only index bits 5:0, so a
-// table repeating every 16 bytes leaves bits 5:4 free, and the encoder never
-// masks its nibbles.
-const TABLE_LOWER: [u8; 64] = *b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-const TABLE_UPPER: [u8; 64] = *b"0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF";
-
 /// `vpmultishiftqb` control. Each qword is the `vpmovzxbw` image of four
 /// bytes, `[b0, 0, b1, 0, b2, 0, b3, 0]`: the window at bit `16 * i + 4`
 /// carries `b_i`'s high nibble, the one at `16 * i` carries `b_i` itself.
@@ -32,18 +27,6 @@ const MULTISHIFT_CTL: [u8; 64] = [
     4, 0, 20, 16, 36, 32, 52, 48, 4, 0, 20, 16, 36, 32, 52, 48, 4, 0, 20, 16, 36, 32, 52, 48, 4, 0,
     20, 16, 36, 32, 52, 48, 4, 0, 20, 16, 36, 32, 52, 48, 4, 0, 20, 16, 36, 32, 52, 48, 4, 0, 20,
     16, 36, 32, 52, 48, 4, 0, 20, 16, 36, 32, 52, 48,
-];
-
-/// ASCII -> nibble, `0xFF` for everything else. `vpermi2b` ignores bit 7, so
-/// bytes `>= 0x80` alias onto this table and are rejected from the input.
-const DECODE_TABLE: [u8; 128] = [
-    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
-    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
-    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 255, 255, 255,
-    255, 255, 255, 255, 10, 11, 12, 13, 14, 15, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
-    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 10, 11, 12, 13,
-    14, 15, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
-    255, 255, 255, 255, 255, 255, 255, 255,
 ];
 
 /// `vpmaddubsw` weights: each character pair folds to `hi * 16 + lo`.
@@ -83,8 +66,8 @@ fn encode_tail(config: Config, src: &[u8], dst: &mut [u8]) {
 
 #[inline(never)]
 #[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
-fn decode_tail(src: &[u8], dst: &mut [u8]) -> Result<(), Error> {
-    scalar::decode_slice(src, dst)
+fn decode_tail(config: Config, src: &[u8], dst: &mut [u8]) -> Result<(), Error> {
+    scalar::decode_slice(config, src, dst)
 }
 
 /// 32 bytes -> 64 characters.
@@ -100,7 +83,9 @@ kernel! { "avx512f", "avx512bw", "avx512vbmi" =>
     /// Encodes `input` into `dst`, which must hold `2 * input.len()` bytes.
     #[inline]
     pub(crate) fn encode_slice_avx512_vbmi(config: Config, input: &[u8], dst: &mut [u8]) {
-        let table: __m512i = load(if config.uppercase { &TABLE_UPPER } else { &TABLE_LOWER });
+        // The alphabet four times over: `vpermb` reads only index bits 5:0, so
+        // the encoder never masks its nibbles.
+        let table = _mm512_broadcast_i32x4(load(config.alphabet.as_bytes()));
         let ctl: __m512i = load(&MULTISHIFT_CTL);
         let dst = &mut dst[..2 * input.len()];
 
@@ -191,10 +176,15 @@ fn decode_block(k: &DecodeConstants, src: &[u8; DEC_BLOCK]) -> Option<[__m256i; 
 kernel! { "avx512f", "avx512bw", "avx512vbmi" =>
     /// Decodes `input` into `dst`, which must hold `input.len() / 2` bytes.
     #[inline]
-    pub(crate) fn decode_slice_avx512_vbmi(input: &[u8], dst: &mut [u8]) -> Result<(), Error> {
+    pub(crate) fn decode_slice_avx512_vbmi(
+        config: Config,
+        input: &[u8],
+        dst: &mut [u8],
+    ) -> Result<(), Error> {
+        let table = config.alphabet.decode_table();
         let k = DecodeConstants {
-            lut_lo: load(window(&DECODE_TABLE, 0)),
-            lut_hi: load(window(&DECODE_TABLE, 64)),
+            lut_lo: load(window(table, 0)),
+            lut_hi: load(window(table, 64)),
             weights: load(&WEIGHTS),
         };
         let mut input = input;
@@ -207,7 +197,7 @@ kernel! { "avx512f", "avx512bw", "avx512vbmi" =>
             let head = (32 - (dst.as_ptr().addr() & 31)) & 31;
             let (head_src, rest) = input.split_at(2 * head);
             let (head_dst, rest_dst) = core::mem::take(&mut dst).split_at_mut(head);
-            decode_tail(head_src, head_dst)?;
+            decode_tail(config, head_src, head_dst)?;
             (input, dst) = (rest, rest_dst);
         }
 
@@ -242,7 +232,7 @@ kernel! { "avx512f", "avx512bw", "avx512vbmi" =>
         }
 
         if !rest.is_empty() {
-            decode_tail(rest, rest_dst)?;
+            decode_tail(config, rest, rest_dst)?;
         }
         Ok(())
     }
