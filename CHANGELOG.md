@@ -8,6 +8,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Pre-1.0, a minor bump (`0.x`) is where breaking changes land; patch releases stay
 compatible.
 
+## Unreleased
+
+### Changed
+
+* **Requires `cpu-dispatch` 0.2**, now a dependency on every target: 0.2
+  builds on all of them, soft-float included, so the target-specific
+  dependency table is gone. On bare metal (`target_os = "none"` or `"uefi"`)
+  with SSE2 enabled, it detects CPU features only once the program calls
+  `cpu_dispatch::detect_bare_metal`.
+* **The SIMD kernels need SSE2 at compile time**, as in `base64-turbo`.
+  `i586` targets now run scalar only, reversing 0.4.2: no CPU they run on has
+  AVX2.
+
+### Internal
+
+* The scalar-only `simd` stub is inline in `lib.rs`; `simd/none.rs` is gone.
+* The tests and the fuzz target gate the raw SIMD kernels on SSE2, as the
+  crate does, instead of on the architecture.
+
 ## 0.4.2
 
 ### Fixed

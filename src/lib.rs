@@ -6,8 +6,9 @@
 //!
 //! The best kernel is picked per call: **AVX-512 VBMI** or **AVX2** on x86 via
 //! runtime detection, and a scalar kernel in safe Rust everywhere else.
-//! `no_std` is supported. Soft-float x86 targets (`x86_64-unknown-none`,
-//! `*-uefi`) run scalar only, as rustc refuses vector features there.
+//! `no_std` is supported. x86 targets without SSE2 run scalar only: rustc
+//! refuses vector features on soft-float ones (`x86_64-unknown-none`,
+//! `*-uefi`), and `i586` CPUs have no AVX2.
 //!
 //! ## Usage
 //!
@@ -39,7 +40,7 @@
 //! | Feature | Default | Description |
 //! |---------|---------|-------------|
 //! | **`std`** | Yes | `String`/`Vec` APIs. The slice APIs and every SIMD kernel work without it. |
-//! | **`unstable`** | No | Exposes the raw kernels (`encode_avx2`, `decode_avx512_vbmi`, …), compiled on x86 except soft-float targets; each returns `None` where the CPU lacks it. |
+//! | **`unstable`** | No | Exposes the raw kernels (`encode_avx2`, `decode_avx512_vbmi`, …), compiled on x86 with SSE2; each returns `None` where the CPU lacks it. |
 //!
 //! ## Selecting a Backend
 //!
@@ -51,6 +52,11 @@
 //! RUSTFLAGS='-C target-cpu=native' cargo build
 //! RUSTFLAGS='-C target-feature=+avx512f,+avx512bw,+avx512vbmi' cargo build
 //! ```
+//!
+//! On bare metal (`target_os = "none"` or `"uefi"`) with SSE2 enabled,
+//! detection waits until the program calls the `unsafe`
+//! [`cpu_dispatch::detect_bare_metal`](https://docs.rs/cpu-dispatch/0.2/cpu_dispatch/fn.detect_bare_metal.html);
+//! until then only the target's own features count.
 //!
 //! The crate is `#![forbid(unsafe_code)]`. Feature detection, kernel entry
 //! and the vector loads, stores and prefetches come from
@@ -76,20 +82,26 @@ mod engine;
 mod error;
 mod scalar;
 
-// cpu-dispatch's own gate on its `x86` module: x86 targets that may use
-// vector registers, which excludes soft-float ones (`x86_64-unknown-none`,
-// `*-uefi`).
-#[cfg(any(
-    target_feature = "sse2",
-    all(target_arch = "x86", not(any(target_os = "none", target_os = "uefi")))
-))]
+// Soft-float x86 targets (`x86_64-unknown-none`, `*-uefi`) can't enable SSE in a
+// kernel (rust-lang/rust#117938). `i586` can, but its CPUs never have AVX2.
+#[cfg(target_feature = "sse2")]
 mod simd;
-#[cfg(not(any(
-    target_feature = "sse2",
-    all(target_arch = "x86", not(any(target_os = "none", target_os = "uefi")))
-)))]
-#[path = "simd/none.rs"]
-mod simd;
+
+/// No vector kernels on this target: every call runs scalar.
+#[cfg(not(target_feature = "sse2"))]
+mod simd {
+    use crate::{Config, Error};
+
+    #[inline]
+    pub(crate) const fn encode(_: Config, _: &[u8], _: &mut [u8]) -> bool {
+        false
+    }
+
+    #[inline]
+    pub(crate) const fn decode(_: &[u8], _: &mut [u8]) -> Option<Result<(), Error>> {
+        None
+    }
+}
 
 pub use engine::{Engine, LOWER_CASE, UPPER_CASE};
 pub use error::Error;

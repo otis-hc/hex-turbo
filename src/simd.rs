@@ -61,7 +61,7 @@ pub(crate) fn decode(input: &[u8], dst: &mut [u8]) -> Option<Result<(), Error>> 
     }
 }
 
-/// The raw vector kernels, compiled wherever this module is.
+/// The raw vector kernels, compiled wherever this module is: x86 with SSE2.
 #[cfg(feature = "unstable")]
 impl crate::Engine {
     /// Encodes with the AVX2 kernel directly.

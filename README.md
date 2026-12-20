@@ -11,7 +11,7 @@
   Zen 5, up to ~4x faster than the next crate.
 * **Proven.** `#![forbid(unsafe_code)]`. CPU-feature tokens and vector moves come from
   [`cpu-dispatch`](https://crates.io/crates/cpu-dispatch), where Kani proves every memory
-  access exact. It's the only runtime dependency, and only on x86.
+  access exact. It's the only runtime dependency.
 * **Standard.** RFC 4648 §8 hex, byte for byte what the `hex` crate produces. Decodes
   either case.
 * **`no_std`.** The slice APIs need no allocator.

@@ -17,9 +17,9 @@ const KERNELS: &[(&str, RawEncode, RawDecode)] = &[
         },
         |e, i, d| Some(e.decode_scalar(i, d)),
     ),
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[cfg(target_feature = "sse2")]
     ("avx2", Engine::encode_avx2, Engine::decode_avx2),
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[cfg(target_feature = "sse2")]
     (
         "avx512-vbmi",
         Engine::encode_avx512_vbmi,
