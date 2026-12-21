@@ -141,9 +141,10 @@ const fn same_chars(a: &[u8; 16], b: &[u8; 16]) -> bool {
 /// # }
 /// ```
 pub struct Alphabet {
-    /// RFC 4648 hex in either case: decoded case-insensitively, and by the
-    /// arithmetic AVX2, SSSE3 and SIMD128 decoders instead of the rows.
-    rfc4648: bool,
+    /// RFC 4648 hex decoded in either case, by the arithmetic scalar, AVX2,
+    /// SSSE3 and SIMD128 decoders. Otherwise exactly `chars` decode, through
+    /// the tables.
+    either_case: bool,
     /// Also every vector encoder's table, which AVX2 and VBMI broadcast.
     chars: [u8; 16],
     /// The scalar encoder's table.
@@ -164,11 +165,11 @@ pub struct Alphabet {
 }
 
 impl Alphabet {
-    /// Builds the tables without validating; callers uphold [`Alphabet::new`]'s rules.
+    /// Builds the tables without validating; callers uphold [`Alphabet::new`]'s
+    /// rules, and set `either_case` only for the RFC 4648 characters.
     #[allow(clippy::cast_possible_truncation)] // `i < 16`
-    const fn build(chars: &[u8; 16]) -> Self {
-        let rfc4648 = same_chars(chars, LOWER_CHARS) || same_chars(chars, UPPER_CHARS);
-        let decode = if rfc4648 {
+    const fn build(chars: &[u8; 16], either_case: bool) -> Self {
+        let decode = if either_case {
             RFC4648_DECODE
         } else {
             let mut decode = [0xFFu8; 256];
@@ -181,7 +182,7 @@ impl Alphabet {
         };
 
         Self {
-            rfc4648,
+            either_case,
             chars: *chars,
             pairs: pair_table(chars),
             decode,
@@ -217,7 +218,9 @@ impl Alphabet {
     ///
     /// A custom alphabet decodes exactly its 16 characters. The RFC 4648
     /// characters, in either case, instead yield an alphabet identical to the
-    /// built-in one: it decodes both cases, on every kernel.
+    /// built-in one: it decodes both cases, on every kernel. For one case only,
+    /// use [`LOWER_CASE_STRICT`](crate::LOWER_CASE_STRICT) or
+    /// [`UPPER_CASE_STRICT`](crate::UPPER_CASE_STRICT).
     #[must_use]
     pub const fn new(chars: &[u8; 16]) -> Option<Self> {
         let mut seen = [false; 128];
@@ -230,7 +233,8 @@ impl Alphabet {
             seen[c as usize] = true;
             i += 1;
         }
-        Some(Self::build(chars))
+        let rfc4648 = same_chars(chars, LOWER_CHARS) || same_chars(chars, UPPER_CHARS);
+        Some(Self::build(chars, rfc4648))
     }
 
     /// The 16 characters, nibble 0 first.
@@ -241,8 +245,8 @@ impl Alphabet {
     }
 
     #[inline]
-    pub(crate) const fn is_rfc4648(&self) -> bool {
-        self.rfc4648
+    pub(crate) const fn decodes_either_case(&self) -> bool {
+        self.either_case
     }
 
     #[inline]
@@ -255,8 +259,8 @@ impl Alphabet {
         &self.decode
     }
 
-    /// The rows the AVX2, SSSE3 and SIMD128 decoders look custom alphabets
-    /// up in.
+    /// The rows the AVX2, SSSE3 and SIMD128 decoders look custom and strict
+    /// alphabets up in.
     #[cfg(any(
         target_feature = "sse2",
         all(
@@ -277,7 +281,7 @@ impl Alphabet {
     }
 }
 
-/// Prints the characters, not the tables.
+/// Prints the characters and case handling, not the tables.
 impl fmt::Debug for Alphabet {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Alphabet")
@@ -285,10 +289,13 @@ impl fmt::Debug for Alphabet {
                 "chars",
                 &core::str::from_utf8(&self.chars).unwrap_or_default(),
             )
+            .field("either_case", &self.either_case)
             .finish_non_exhaustive()
     }
 }
 
-pub(crate) static LOWER_TABLE: Alphabet = Alphabet::build(LOWER_CHARS);
+pub(crate) static LOWER_TABLE: Alphabet = Alphabet::build(LOWER_CHARS, true);
+pub(crate) static UPPER_TABLE: Alphabet = Alphabet::build(UPPER_CHARS, true);
 
-pub(crate) static UPPER_TABLE: Alphabet = Alphabet::build(UPPER_CHARS);
+pub(crate) static LOWER_STRICT_TABLE: Alphabet = Alphabet::build(LOWER_CHARS, false);
+pub(crate) static UPPER_STRICT_TABLE: Alphabet = Alphabet::build(UPPER_CHARS, false);

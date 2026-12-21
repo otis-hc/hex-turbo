@@ -241,7 +241,7 @@ pub(crate) fn decode_slice_simd128(
     if len < 32 || !len.is_multiple_of(2) {
         return scalar::decode_slice(config, input, dst);
     }
-    if config.alphabet.is_rfc4648() {
+    if config.alphabet.decodes_either_case() {
         decode(&|src| decode16(src), input, dst)
     } else {
         decode_custom(config.alphabet.rows(), input, dst)

@@ -6,7 +6,7 @@ pub enum Error {
     InvalidLength,
 
     /// The input contains a byte outside the engine's alphabet: `[0-9a-fA-F]`
-    /// for the built-in engines.
+    /// for the built-in engines, one case of it for the strict ones.
     InvalidCharacter,
 
     /// The output buffer passed to a slice API is too small.

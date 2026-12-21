@@ -35,7 +35,15 @@
 //! assert_eq!(&output[..len], b"526177206279746573");
 //! ```
 //!
-//! [`UPPER_CASE`] encodes to `[0-9A-F]`; both engines decode either case.
+//! ## Engines
+//!
+//! | Engine | Encodes to | Decodes |
+//! |--------|------------|---------|
+//! | [`LOWER_CASE`] | `[0-9a-f]` | `[0-9a-fA-F]` |
+//! | [`UPPER_CASE`] | `[0-9A-F]` | `[0-9a-fA-F]` |
+//! | [`LOWER_CASE_STRICT`] | `[0-9a-f]` | `[0-9a-f]` |
+//! | [`UPPER_CASE_STRICT`] | `[0-9A-F]` | `[0-9A-F]` |
+//! | [`Engine::custom`] | its alphabet | exactly its alphabet |
 //!
 //! ## Custom Alphabets
 //!
@@ -198,7 +206,7 @@ mod simd {
 }
 
 pub use alphabet::Alphabet;
-pub use engine::{Engine, LOWER_CASE, UPPER_CASE};
+pub use engine::{Engine, LOWER_CASE, LOWER_CASE_STRICT, UPPER_CASE, UPPER_CASE_STRICT};
 pub use error::Error;
 
 pub(crate) use engine::Config;

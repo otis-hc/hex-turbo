@@ -13,7 +13,7 @@
   [`cpu-dispatch`](https://crates.io/crates/cpu-dispatch), where Kani proves every memory
   access exact. It's the only runtime dependency.
 * **Standard.** RFC 4648 §8 hex, byte for byte what the `hex` crate produces. Decodes
-  either case.
+  either case, or strictly one.
 * **`no_std`.** The slice APIs need no allocator.
 * **Custom alphabets**, built at compile time.
 
@@ -30,6 +30,21 @@ assert_eq!(decoded, b"Hello world");
 ```
 
 `UPPER_CASE` encodes to `[0-9A-F]`.
+
+### Strict decoding
+
+`LOWER_CASE` and `UPPER_CASE` decode either case. `LOWER_CASE_STRICT` and
+`UPPER_CASE_STRICT` decode only the case they encode to:
+
+```rust
+use hex_turbo::{Error, LOWER_CASE_STRICT};
+
+assert_eq!(LOWER_CASE_STRICT.decode("beef").unwrap(), [0xBE, 0xEF]);
+assert_eq!(
+    LOWER_CASE_STRICT.decode("BEEF"),
+    Err(Error::InvalidCharacter)
+);
+```
 
 ### Without allocating
 
@@ -51,7 +66,7 @@ assert_eq!(&dec_buf[..dec_len], input);
 
 ```toml
 [dependencies]
-hex-turbo = { version = "0.4", default-features = false }
+hex-turbo = { version = "0.5", default-features = false }
 ```
 
 ### Custom alphabets

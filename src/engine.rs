@@ -11,7 +11,8 @@ pub(crate) struct Config {
 /// A stateless hex encoder/decoder over an [`Alphabet`].
 ///
 /// `Engine` is `Copy` and holds no state, so it can be shared freely across
-/// threads. Both built-in engines decode either case.
+/// threads. [`LOWER_CASE`] and [`UPPER_CASE`] decode either case;
+/// [`LOWER_CASE_STRICT`] and [`UPPER_CASE_STRICT`] only their own.
 ///
 /// # Examples
 ///
@@ -32,11 +33,36 @@ pub struct Engine {
     pub(crate) config: Config,
 }
 
-/// RFC 4648 §8 alphabet, encoding to `[0-9a-f]`.
+/// RFC 4648 §8 alphabet, encoding to `[0-9a-f]` and decoding either case.
 pub const LOWER_CASE: Engine = Engine::custom(&alphabet::LOWER_TABLE);
 
-/// RFC 4648 §8 alphabet, encoding to `[0-9A-F]`.
+/// RFC 4648 §8 alphabet, encoding to `[0-9A-F]` and decoding either case.
 pub const UPPER_CASE: Engine = Engine::custom(&alphabet::UPPER_TABLE);
+
+/// As [`LOWER_CASE`], but decodes only `[0-9a-f]`.
+///
+/// Every byte string then has exactly one accepted encoding, so encoded text
+/// can be compared or hashed in place of the bytes.
+///
+/// The vector kernels decode it about as fast as [`LOWER_CASE`], the scalar
+/// one up to ~1.6x slower.
+///
+/// # Examples
+///
+/// ```
+/// use hex_turbo::{Error, LOWER_CASE_STRICT};
+///
+/// let mut out = [0u8; 2];
+/// assert_eq!(LOWER_CASE_STRICT.decode_slice("beef", &mut out), Ok(2));
+/// assert_eq!(
+///     LOWER_CASE_STRICT.decode_slice("beEf", &mut out),
+///     Err(Error::InvalidCharacter)
+/// );
+/// ```
+pub const LOWER_CASE_STRICT: Engine = Engine::custom(&alphabet::LOWER_STRICT_TABLE);
+
+/// As [`UPPER_CASE`], but decodes only `[0-9A-F]`; see [`LOWER_CASE_STRICT`].
+pub const UPPER_CASE_STRICT: Engine = Engine::custom(&alphabet::UPPER_STRICT_TABLE);
 
 impl Engine {
     /// Builds an engine over a custom [`Alphabet`].

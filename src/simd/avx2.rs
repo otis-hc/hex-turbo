@@ -496,7 +496,7 @@ kernel! { "avx2" =>
     /// Decodes `input` into `dst`, which must hold `input.len() / 2` bytes.
     #[inline]
     pub(crate) fn decode_slice_avx2(config: Config, input: &[u8], dst: &mut [u8]) -> Result<(), Error> {
-        if !config.alphabet.is_rfc4648() {
+        if !config.alphabet.decodes_either_case() {
             decode_custom(config, input, dst)
         } else if input.len() >= BLOCK {
             decode_long(config, input, dst)

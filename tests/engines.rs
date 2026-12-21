@@ -1,7 +1,7 @@
 //! The public API, checked against the `hex` crate.
 #![allow(clippy::unwrap_used, clippy::expect_used, missing_docs)]
 
-use hex_turbo::{Engine, Error, LOWER_CASE, UPPER_CASE};
+use hex_turbo::{Engine, Error, LOWER_CASE, LOWER_CASE_STRICT, UPPER_CASE, UPPER_CASE_STRICT};
 use rand::RngExt;
 
 fn random_bytes(len: usize) -> Vec<u8> {
@@ -72,6 +72,40 @@ fn validity_matches_reference_for_every_byte() {
                 );
                 if ours.is_err() {
                     assert_eq!(ours, Err(Error::InvalidCharacter));
+                }
+            }
+        }
+    }
+}
+
+/// A strict engine takes its own output and no byte outside its alphabet,
+/// the other case's letters included.
+#[test]
+fn strict_engines_decode_only_their_case() {
+    let mut out = [0u8; 128];
+    for engine in [LOWER_CASE_STRICT, UPPER_CASE_STRICT] {
+        let chars = engine.alphabet().as_bytes();
+        for len in [2usize, 8, 32, 64, 66, 256] {
+            let input = random_bytes(len / 2);
+            let mut encoded = vec![0u8; len];
+            engine.encode_slice(&input, &mut encoded).unwrap();
+            assert_eq!(engine.decode_slice(&encoded, &mut out), Ok(len / 2));
+            assert_eq!(out[..len / 2], input);
+
+            for pos in [0, len / 2, len - 1] {
+                for byte in 0..=u8::MAX {
+                    let mut input = encoded.clone();
+                    input[pos] = byte;
+                    let expected = if chars.contains(&byte) {
+                        Ok(len / 2)
+                    } else {
+                        Err(Error::InvalidCharacter)
+                    };
+                    assert_eq!(
+                        engine.decode_slice(&input, &mut out),
+                        expected,
+                        "len {len}, pos {pos}, byte {byte:#04x}, {engine:?}"
+                    );
                 }
             }
         }

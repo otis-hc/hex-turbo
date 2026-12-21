@@ -181,7 +181,7 @@ kernel! { "ssse3" =>
         if len < 32 || !len.is_multiple_of(2) {
             return scalar::decode_slice(config, input, dst);
         }
-        if !config.alphabet.is_rfc4648() {
+        if !config.alphabet.decodes_either_case() {
             return decode_custom(config.alphabet.rows(), input, dst);
         }
         let k = DecodeConstants {

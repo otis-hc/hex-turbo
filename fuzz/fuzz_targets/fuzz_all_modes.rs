@@ -1,6 +1,8 @@
 #![no_main]
 
-use hex_turbo::{Alphabet, Engine, Error, LOWER_CASE, UPPER_CASE};
+use hex_turbo::{
+    Alphabet, Engine, Error, LOWER_CASE, LOWER_CASE_STRICT, UPPER_CASE, UPPER_CASE_STRICT,
+};
 use libfuzzer_sys::fuzz_target;
 
 type RawEncode = fn(&Engine, &[u8], &mut [u8]) -> Option<()>;
@@ -43,10 +45,12 @@ static WIDE: Alphabet = match Alphabet::new(b"z!A0#~cP3%Ea5Z&C") {
     None => unreachable!(),
 };
 
-/// The engines, and whether each is custom: decodes exactly its alphabet.
-const ENGINES: [(Engine, bool); 4] = [
+/// The engines, and whether each decodes exactly its alphabet, not either case.
+const ENGINES: [(Engine, bool); 6] = [
     (LOWER_CASE, false),
     (UPPER_CASE, false),
+    (LOWER_CASE_STRICT, true),
+    (UPPER_CASE_STRICT, true),
     (Engine::custom(&MODHEX), true),
     (Engine::custom(&WIDE), true),
 ];
@@ -55,7 +59,7 @@ fuzz_target!(|data: &[u8]| {
     let Some((&selector, payload)) = data.split_first() else {
         return;
     };
-    let (engine, custom) = ENGINES[usize::from(selector) % ENGINES.len()];
+    let (engine, exact) = ENGINES[usize::from(selector) % ENGINES.len()];
     let chars = engine.alphabet().as_bytes();
     let expected: String = hex::encode(payload)
         .chars()
@@ -66,8 +70,8 @@ fuzz_target!(|data: &[u8]| {
     assert_eq!(encoded, expected);
     assert_eq!(engine.decode(&encoded).unwrap(), payload);
 
-    // The built-in engines decode either case.
-    if !custom {
+    // The other engines decode either case.
+    if !exact {
         assert_eq!(
             engine.decode(encoded.to_ascii_lowercase()).unwrap(),
             payload
@@ -78,11 +82,11 @@ fuzz_target!(|data: &[u8]| {
         );
     }
 
-    check_slice_apis(&engine, custom, payload, encoded.as_bytes());
+    check_slice_apis(&engine, exact, payload, encoded.as_bytes());
     for &(name, encode, decode) in KERNELS {
         check_kernel(
             &engine,
-            custom,
+            exact,
             name,
             encode,
             decode,
@@ -93,21 +97,21 @@ fuzz_target!(|data: &[u8]| {
 });
 
 /// `input` mapped from `engine`'s alphabet onto lowercase hex, for `hex` to
-/// judge. Other bytes stay for the built-in engines, which also take the
-/// other case, and become invalid for custom ones.
-fn as_rfc4648(engine: &Engine, custom: bool, input: &[u8]) -> Vec<u8> {
+/// judge. Other bytes stay for the engines that take either case, and become
+/// invalid for the exact ones.
+fn as_rfc4648(engine: &Engine, exact: bool, input: &[u8]) -> Vec<u8> {
     let chars = engine.alphabet().as_bytes();
     input
         .iter()
         .map(|b| match chars.iter().position(|c| c == b) {
             Some(i) => b"0123456789abcdef"[i],
-            None if custom => b'x',
+            None if exact => b'x',
             None => *b,
         })
         .collect()
 }
 
-fn check_slice_apis(engine: &Engine, custom: bool, payload: &[u8], encoded: &[u8]) {
+fn check_slice_apis(engine: &Engine, exact: bool, payload: &[u8], encoded: &[u8]) {
     let mut out = vec![0u8; encoded.len()];
     assert_eq!(engine.encode_slice(payload, &mut out), Ok(encoded.len()));
     assert_eq!(out, encoded);
@@ -126,7 +130,7 @@ fn check_slice_apis(engine: &Engine, custom: bool, payload: &[u8], encoded: &[u8
     // Arbitrary bytes may decode or not, but must agree with `hex` and never panic.
     let mut out = vec![0u8; engine.decoded_len(payload.len())];
     let ours = engine.decode_slice(payload, &mut out);
-    let theirs = hex::decode(as_rfc4648(engine, custom, payload));
+    let theirs = hex::decode(as_rfc4648(engine, exact, payload));
     assert_eq!(ours.is_ok(), theirs.is_ok(), "{ours:?}");
     if let Ok(n) = ours {
         assert_eq!(out[..n], theirs.unwrap());
@@ -138,7 +142,7 @@ fn check_slice_apis(engine: &Engine, custom: bool, payload: &[u8], encoded: &[u8
 /// must still return.
 fn check_kernel(
     engine: &Engine,
-    custom: bool,
+    exact: bool,
     name: &str,
     encode: RawEncode,
     decode: RawDecode,
@@ -162,7 +166,7 @@ fn check_kernel(
     let ours = decode(engine, payload, &mut out).unwrap_or_else(|| panic!("{name}: unavailable"));
     assert_eq!(
         ours.is_ok(),
-        hex::decode(as_rfc4648(engine, custom, payload)).is_ok(),
+        hex::decode(as_rfc4648(engine, exact, payload)).is_ok(),
         "{name}: {ours:?}"
     );
 }

@@ -1,7 +1,7 @@
 //! Shared helpers for the per-kernel test suites. Each suite passes in its own
 //! kernel; the inputs, oracle and checks are common.
 
-use crate::alphabet::{LOWER_TABLE, UPPER_TABLE};
+use crate::alphabet::{LOWER_STRICT_TABLE, LOWER_TABLE, UPPER_STRICT_TABLE, UPPER_TABLE};
 use crate::{Alphabet, Config, Error};
 use rand::RngExt;
 
@@ -25,13 +25,19 @@ pub(crate) const LOWER: Config = Config {
 pub(crate) const UPPER: Config = Config {
     alphabet: &UPPER_TABLE,
 };
+pub(crate) const LOWER_STRICT: Config = Config {
+    alphabet: &LOWER_STRICT_TABLE,
+};
+pub(crate) const UPPER_STRICT: Config = Config {
+    alphabet: &UPPER_STRICT_TABLE,
+};
 pub(crate) const MODHEX: Config = Config {
     alphabet: &MODHEX_TABLE,
 };
 pub(crate) const WIDE: Config = Config {
     alphabet: &WIDE_TABLE,
 };
-pub(crate) const CONFIGS: [Config; 4] = [LOWER, UPPER, MODHEX, WIDE];
+pub(crate) const CONFIGS: [Config; 6] = [LOWER, UPPER, LOWER_STRICT, UPPER_STRICT, MODHEX, WIDE];
 
 pub(crate) fn bytes(len: usize) -> Vec<u8> {
     let mut bytes = vec![0; len];
@@ -49,9 +55,9 @@ pub(crate) fn oracle_encode(config: Config, input: &[u8]) -> String {
 }
 
 /// Whether `config` accepts `byte`: RFC 4648 hex in either case, or exactly
-/// a custom alphabet's characters.
+/// a strict or custom alphabet's characters.
 fn accepts(config: Config, byte: u8) -> bool {
-    if config.alphabet.is_rfc4648() {
+    if config.alphabet.decodes_either_case() {
         byte.is_ascii_hexdigit()
     } else {
         config.alphabet.as_bytes().contains(&byte)
@@ -69,7 +75,7 @@ pub(crate) fn check_encode(config: Config, encode: impl Fn(Config, &[u8], &mut [
 }
 
 /// Decodes the encoding of `len` random bytes into exactly sized buffers:
-/// in lower, upper and random mixed case for RFC 4648, as is otherwise.
+/// in lower, upper and random mixed case where either decodes, as is otherwise.
 pub(crate) fn check_decode(
     config: Config,
     decode: impl Fn(&[u8], &mut [u8]) -> Result<(), Error>,
@@ -78,7 +84,7 @@ pub(crate) fn check_decode(
     let mut rng = rand::rng();
     let input = bytes(len);
     let encoded = oracle_encode(config, &input).into_bytes();
-    let variants = if config.alphabet.is_rfc4648() {
+    let variants = if config.alphabet.decodes_either_case() {
         let upper = encoded.to_ascii_uppercase();
         let lower = encoded.to_ascii_lowercase();
         let mixed = lower

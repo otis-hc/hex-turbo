@@ -8,6 +8,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Pre-1.0, a minor bump (`0.x`) is where breaking changes land; patch releases stay
 compatible.
 
+## 0.5.0
+
+### Added
+
+* **Strict decoding**: `LOWER_CASE_STRICT` and `UPPER_CASE_STRICT` encode as
+  `LOWER_CASE` and `UPPER_CASE` do, but decode only their own case; the other
+  case's letters are an `Error::InvalidCharacter`. They decode through the
+  custom-alphabet paths of every kernel. On Coffee Lake, against the default
+  engines: AVX2 is equal from 256 characters and ~1.5 ns slower at 32 to 64,
+  SSSE3 within ~11%, scalar up to 1.6x slower on long inputs.
+
+### Changed
+
+* `Alphabet`'s `Debug` output says whether it decodes either case.
+
 ## 0.4.3
 
 ### Added

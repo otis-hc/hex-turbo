@@ -13,8 +13,8 @@
 //! Rejected on measurement: mixing table and arithmetic per iteration (decode
 //! -10%) and unrolling decode to eight groups (-29%).
 //!
-//! The arithmetic decoder knows only RFC 4648 hex; custom alphabets decode
-//! through their table, two loads per byte.
+//! The arithmetic decoder knows only RFC 4648 hex in either case; custom and
+//! strict alphabets decode through their table, two loads per byte.
 
 use crate::alphabet::RFC4648_DECODE;
 use crate::{Config, Error};
@@ -119,7 +119,7 @@ const fn decode_u64(chars: u64) -> (u32, u64) {
 /// If `dst` is too small.
 #[inline]
 pub(crate) fn decode_slice(config: Config, input: &[u8], dst: &mut [u8]) -> Result<(), Error> {
-    if config.alphabet.is_rfc4648() {
+    if config.alphabet.decodes_either_case() {
         decode_rfc4648(input, dst)
     } else {
         decode_table(config.alphabet.decode_table(), input, dst)
